@@ -1,0 +1,33 @@
+[package]
+name = "phrasehook-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "The phrasehook wake word engine, daemon and config, shared by its CLI and settings window"
+publish = false
+
+[features]
+default = []
+# ALSA capture through cpal (`audio.backend = "alsa"`); needs the ALSA development headers.
+alsa = ["dep:cpal"]
+
+[dependencies]
+anyhow.workspace = true
+bzip2 = "0.6"
+chrono.workspace = true
+cpal = { version = "0.18.2", optional = true }
+libc.workspace = true
+log.workspace = true
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.11.3"
+sherpa-onnx = "2.0.3"
+signal-hook.workspace = true
+tar = "0.4"
+tempfile.workspace = true
+toml = "1.2.3"
+unicode-normalization = "0.1.26"
+ureq = "2"

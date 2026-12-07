@@ -1,0 +1,5 @@
+# The build environment for `just appimage`: Ubuntu 22.04, as in CI.
+FROM docker.io/library/ubuntu:22.04
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
+COPY setup-ubuntu.sh /tmp/
+RUN /tmp/setup-ubuntu.sh && rm -rf /var/lib/apt/lists/* /tmp/setup-ubuntu.sh

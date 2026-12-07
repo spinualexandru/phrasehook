@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata, shown by software centres and AppImage managers. build.sh refuses to
+     package a version that has no <release> entry here. -->
+<component type="desktop-application">
+  <id>io.github.spinualexandru.phrasehook</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>phrasehook</name>
+  <summary>Run commands when you say a wake phrase</summary>
+  <developer id="io.github.spinualexandru">
+    <name>Alex Spinu</name>
+  </developer>
+  <description>
+    <p>
+      phrasehook is a fully local, open-vocabulary wake word daemon. Write the phrases your
+      computer should answer to, and the commands, notifications, sounds and webhooks each one
+      runs. There is no model to train and nothing leaves your machine.
+    </p>
+    <p>Features:</p>
+    <ul>
+      <li>Any wake phrase, with the names your computer answers to and how they may sound</li>
+      <li>Shell commands, desktop notifications, sounds and webhooks as actions</li>
+      <li>A settings window to edit phrases and run the daemon in the background</li>
+      <li>Hot reload of the config file, and a command line for scripting</li>
+    </ul>
+    <p>
+      It captures audio with pw-cat (PipeWire) or parec (PulseAudio), and runs in the background
+      as a systemd user service.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/spinualexandru/phrasehook</url>
+  <launchable type="desktop-id">io.github.spinualexandru.phrasehook.desktop</launchable>
+  <icon type="stock">io.github.spinualexandru.phrasehook</icon>
+  <categories>
+    <category>Utility</category>
+    <category>Accessibility</category>
+  </categories>
+  <keywords>
+    <keyword>wake word</keyword>
+    <keyword>hotword</keyword>
+    <keyword>voice</keyword>
+  </keywords>
+  <provides>
+    <binary>phrasehook</binary>
+  </provides>
+  <supports>
+    <control>voice</control>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-07"/>
+  </releases>
+</component>

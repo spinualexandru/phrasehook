@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=phrasehook
+GenericName=Wake Word Daemon
+Comment=Run commands when you say a wake phrase
+Exec=phrasehook gui
+Icon=io.github.spinualexandru.phrasehook
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=wake word;hotword;voice;speech;microphone;
+StartupNotify=false
+StartupWMClass=io.github.spinualexandru.phrasehook

@@ -1,0 +1,63 @@
+# phrasehook configuration
+# Docs & commands: run `phrasehook doctor`, `phrasehook phrases`, or `phrasehook test`
+# Editing this file hot-reloads the running daemon automatically.
+
+[engine]
+# Open-vocabulary local wake word model (auto-downloaded on first run):
+#   "gigaspeech-en" -> English Zipformer 3.3M INT8 (~16 MB, BPE - handles made-up names & phonetic aliases!)
+#   "zh-en"         -> Bilingual Chinese + English Zipformer 3M (~31 MB)
+model = "gigaspeech-en"
+precision = "int8"
+num_threads = 2
+keywords_score = 1.5      # Token boost (higher = easier to trigger)
+keywords_threshold = 0.25 # Acoustic threshold 0.0-1.0 (lower = more sensitive)
+cooldown = 2.0            # Seconds before the same wake phrase can fire again
+
+[vad]
+# Silero VAD gates the wake-word engine so idle CPU usage stays near 0%.
+enabled = true
+threshold = 0.45
+pre_roll_ms = 400         # Preserves audio before speech starts so "Hey..." is never clipped
+hangover_ms = 800         # Keeps listening briefly after speech stops
+
+[audio]
+# "auto" prefers PipeWire (pw-cat) -> PulseAudio (parec) -> ALSA.
+backend = "auto"
+# "default" follows your active PipeWire/PulseAudio microphone automatically.
+device = "default"
+
+[feedback]
+# Uncomment for an audible confirmation on every match:
+# "chime", "ding", "pop" or the path to a sound file.
+# sound = "chime"
+notify = false
+
+[agent]
+# The names it answers to, each with the other ways it may be heard
+# (`may_sound_like`). A name without those can be a plain string: "Jarvis".
+names = [
+  { name = "Computer", may_sound_like = ["Comm pewter"] },
+  { name = "Newton", may_sound_like = ["Newtown", "Newawn"] },
+]
+
+# A phrase with {{name}} is listened for with each of the agent's names.
+# Action templates support: {{name}} (the name heard), {{phrase}}, {{matched}},
+# {{hostname}}, {{user}}, {{timestamp}}, plus `|shell` quoting.
+[[phrases]]
+phrase = "Hey, {{name}}"
+  [[phrases.actions]]
+  type = "notify"
+  title = "phrasehook"
+  body = "Heard '{{phrase}}' on {{hostname}} (matched '{{matched}}')"
+
+  [[phrases.actions]]
+  type = "sound"
+  sound = "chime"
+
+# Example shell command phrase (disabled by default - set enabled = true to use):
+[[phrases]]
+enabled = false
+phrase = "Bye, {{name}}"
+  [[phrases.actions]]
+  type = "command"
+  command = "ydotool type 'Bye from {{hostname}}'"
