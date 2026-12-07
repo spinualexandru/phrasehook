@@ -1,0 +1,8 @@
+#!/bin/sh
+# Opened with no arguments from a file manager (no terminal), the AppImage shows the settings
+# window; from a terminal it is the `phrasehook` command line, as installed binaries are.
+here=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+if [ $# -eq 0 ] && [ ! -t 1 ]; then
+    set -- gui
+fi
+exec "$here/usr/bin/phrasehook" "$@"

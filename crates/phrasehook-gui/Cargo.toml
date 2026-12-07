@@ -1,0 +1,20 @@
+[package]
+name = "phrasehook-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Settings window for the phrasehook wake word daemon, opened by `phrasehook gui`"
+publish = false
+
+[dependencies]
+# Anomaly's Rune UI framework, pinned in the workspace root next to the patches it needs.
+rune.workspace = true
+rune-kit.workspace = true
+
+phrasehook-core.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+toml_edit = "0.25"

@@ -1,0 +1,66 @@
+{
+  "engine": {
+    "model": "gigaspeech-en",
+    "precision": "int8",
+    "num_threads": 2,
+    "keywords_score": 1.5,
+    "keywords_threshold": 0.25,
+    "cooldown": 2.0
+  },
+  "vad": {
+    "enabled": true,
+    "threshold": 0.45,
+    "pre_roll_ms": 400,
+    "hangover_ms": 800
+  },
+  "audio": {
+    "backend": "auto",
+    "device": "default"
+  },
+  "feedback": {
+    "notify": false
+  },
+  "agent": {
+    "names": [
+      {
+        "name": "Computer",
+        "may_sound_like": [
+          "Comm pewter"
+        ]
+      },
+      {
+        "name": "Newton",
+        "may_sound_like": [
+          "Newtown",
+          "Newawn"
+        ]
+      }
+    ]
+  },
+  "phrases": [
+    {
+      "phrase": "Hey, {{name}}",
+      "actions": [
+        {
+          "type": "notify",
+          "title": "phrasehook",
+          "body": "Heard '{{phrase}}' on {{hostname}} (matched '{{matched}}')"
+        },
+        {
+          "type": "sound",
+          "sound": "chime"
+        }
+      ]
+    },
+    {
+      "enabled": false,
+      "phrase": "Bye, {{name}}",
+      "actions": [
+        {
+          "type": "command",
+          "command": "ydotool type 'Bye from {{hostname}}'"
+        }
+      ]
+    }
+  ]
+}
