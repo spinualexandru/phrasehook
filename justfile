@@ -19,12 +19,12 @@ uninstall:
 restart:
     cargo run -- service restart
 
-# Build target/appimage/phrasehook-<version>-<arch>.AppImage in an Ubuntu 22.04 container, so that
-# it runs on any system with glibc 2.35 or newer. `just appimage docker` uses Docker instead.
-appimage engine="podman":
-    {{engine}} build -t phrasehook-appimage-build packaging/appimage
+# Build the release tarball and AppImage into target/dist/ in an Ubuntu 22.04 container, so that
+# they run on any system with glibc 2.35 or newer. `just dist docker` uses Docker instead.
+dist engine="podman":
+    {{engine}} build -t phrasehook-dist-build packaging
     {{engine}} run --rm -v "$PWD:/src:Z" -w /src \
-        -v phrasehook-appimage-registry:/usr/local/cargo/registry \
-        -v phrasehook-appimage-git:/usr/local/cargo/git \
-        -e CARGO_TARGET_DIR=/src/target/appimage/cargo \
-        phrasehook-appimage-build packaging/appimage/build.sh
+        -v phrasehook-dist-registry:/usr/local/cargo/registry \
+        -v phrasehook-dist-git:/usr/local/cargo/git \
+        -e CARGO_TARGET_DIR=/src/target/dist/cargo \
+        phrasehook-dist-build packaging/build.sh

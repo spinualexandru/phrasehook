@@ -39,7 +39,7 @@ phrasehook gui
 
 ## AppImage
 
-Each release also ships `phrasehook-<version>-<arch>.AppImage` (x86_64 and aarch64) for any distribution with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later):
+Each release ships, for x86_64 and aarch64, `phrasehook-<version>-<arch>.AppImage` and a plain `phrasehook-<version>-<arch>-unknown-linux-gnu.tar.gz` with just the binary. Both run on any distribution with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later):
 
 ```bash
 chmod +x phrasehook-*.AppImage
@@ -49,7 +49,9 @@ chmod +x phrasehook-*.AppImage
 
 Opened from a file manager it shows the settings window. The service unit runs the AppImage file itself, so after moving it, run `service install` again (or switch **Run in background** off and on). AppImageUpdate, Gear Lever and AppImageLauncher can update it in place. Capture, notifications and sounds use the host's `pw-cat` / `parec`, `notify-send` and players, as below.
 
-`just appimage` builds one from this checkout into `target/appimage/`, inside an Ubuntu 22.04 container (podman; `just appimage docker` for Docker). The files are in `packaging/appimage/`; CI (`.github/workflows/appimage.yml`) builds both architectures, starts them on newer distributions, and attaches them to a draft release for each `v*` tag.
+`just dist` builds both from this checkout into `target/dist/`, inside an Ubuntu 22.04 container (podman; `just dist docker` for Docker), with `packaging/build.sh`.
+
+To release, bump `version` in `Cargo.toml`, add a matching `<release>` entry to `packaging/appimage/io.github.spinualexandru.phrasehook.metainfo.xml`, push, and run the **Release** workflow from the Actions tab. It builds both architectures, starts them on newer distributions, and publishes the GitHub release `v<version>` on that commit with the tarballs, AppImages and `SHA256SUMS` (or a draft, if you tick the box).
 
 ## Building
 

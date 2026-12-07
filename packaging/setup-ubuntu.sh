@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Install what packaging/appimage/build.sh needs on Ubuntu 22.04, the AppImage's oldest
-# supported base: its glibc (2.35) is the floor for every system the AppImage runs on.
-# Used by the Containerfile (`just appimage`) and by CI.
+# Install what packaging/build.sh needs on Ubuntu 22.04, the oldest supported base: its glibc
+# (2.35) is the floor for every system the release binaries run on.
+# Used by the Containerfile (`just dist`) and by CI.
 set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
