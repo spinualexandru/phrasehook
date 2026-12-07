@@ -1,16 +1,19 @@
-# Builds the AppImages on Ubuntu 22.04 (their glibc floor), checks that they start on newer
-# distributions, and on a `v*` tag attaches them to a draft GitHub release for review.
-name: AppImage
+# Builds the release tarballs and AppImages on Ubuntu 22.04 (their glibc floor) and checks that
+# they start on newer distributions. release.yml calls it to build what it publishes.
+name: Build
 
 on:
-  push:
-    tags: ["v*"]
   pull_request:
     paths:
-      - "packaging/appimage/**"
-      - ".github/workflows/appimage.yml"
+      - "packaging/**"
+      - ".github/workflows/build.yml"
+      - ".github/workflows/release.yml"
       - "Cargo.lock"
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      APPIMAGE_GPG_KEY:
+        required: false
 
 permissions:
   contents: read
@@ -30,11 +33,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install build tools
         run: |
-          packaging/appimage/setup-ubuntu.sh
+          packaging/setup-ubuntu.sh
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: appimage-${{ matrix.arch }}
+          key: dist-${{ matrix.arch }}
       - name: Import the signing key
         env:
           GPG_KEY: ${{ secrets.APPIMAGE_GPG_KEY }}
@@ -44,16 +47,16 @@ jobs:
           fingerprint=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
           echo "SIGN_KEY=$fingerprint" >> "$GITHUB_ENV"
       - name: Build
-        env:
-          UPDATE_INFORMATION: gh-releases-zsync|${{ github.repository_owner }}|${{ github.event.repository.name }}|latest|phrasehook-*-${{ matrix.arch }}.AppImage.zsync
-        run: packaging/appimage/build.sh
+        run: |
+          export UPDATE_INFORMATION="gh-releases-zsync|${GITHUB_REPOSITORY%%/*}|${GITHUB_REPOSITORY#*/}|latest|phrasehook-*-${{ matrix.arch }}.AppImage.zsync"
+          packaging/build.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: appimage-${{ matrix.arch }}
+          name: dist-${{ matrix.arch }}
           path: |
-            target/appimage/*.AppImage
-            target/appimage/*.AppImage.zsync
-            target/appimage/*.AppImage.sha256
+            target/dist/*.tar.gz
+            target/dist/*.AppImage
+            target/dist/*.AppImage.zsync
           if-no-files-found: error
 
   smoke:
@@ -70,8 +73,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: appimage-${{ matrix.arch }}
-      - name: Start it
+          name: dist-${{ matrix.arch }}
+      - name: Start the tarball's binary
+        run: |
+          tarball=$(ls phrasehook-*-unknown-linux-gnu.tar.gz)
+          tar -xzf "$tarball"
+          "./${tarball%.tar.gz}/phrasehook" --version
+          "./${tarball%.tar.gz}/phrasehook" --help >/dev/null
+      - name: Start the AppImage
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
@@ -79,28 +88,3 @@ jobs:
           chmod +x "$image"
           "./$image" --version
           "./$image" --help >/dev/null
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, smoke]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: appimage-*
-          merge-multiple: true
-      - name: Attach to a draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          cat *.AppImage.sha256 > SHA256SUMS
-          files=(*.AppImage *.AppImage.zsync SHA256SUMS)
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${files[@]}" --clobber
-          else
-            gh release create "$TAG" "${files[@]}" --draft --verify-tag --generate-notes
-          fi

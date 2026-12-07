@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Build target/appimage/phrasehook-<version>-<arch>.AppImage from this checkout.
+# Build the release files for this machine's architecture from this checkout, into target/dist/:
+#   phrasehook-<version>-<arch>-unknown-linux-gnu.tar.gz   the binary, with the licenses and README
+#   phrasehook-<version>-<arch>.AppImage                   the same binary, with desktop integration
 #
-# Run it on the oldest system the AppImage should start on, as the binary needs that system's
-# glibc or newer: `just appimage` runs it in an Ubuntu 22.04 container, and so does CI.
+# Run it on the oldest system they should start on, as the binary needs that system's glibc or
+# newer: `just dist` runs it in an Ubuntu 22.04 container, and so does CI.
 #
 # Environment:
 #   UPDATE_INFORMATION  embedded update info, e.g.
@@ -37,9 +39,9 @@ esac
 # bundled; the graphics and Wayland stack is loaded at runtime from the host and must not be.
 ALLOWED_LIBS='^(libc|libm|libdl|librt|libpthread|libgcc_s|libstdc\+\+|ld-linux-[a-z0-9-]+)\.so'
 
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(cd "$(dirname "$0")/appimage" && pwd)
 root=$(cd "$here/../.." && pwd)
-out=$root/target/appimage
+out=$root/target/dist
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
 metainfo=$here/$APP_ID.metainfo.xml
@@ -81,7 +83,16 @@ if [ -n "$unexpected" ]; then
     exit 1
 fi
 glibc=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -n 1)
-echo "build.sh: the AppImage needs ${glibc/_/ } or newer"
+echo "build.sh: the binary needs ${glibc/_/ } or newer"
+
+# The tarball, named by Rust target triple as cargo-binstall and similar installers expect.
+tarball=phrasehook-$version-$arch-unknown-linux-gnu
+rm -rf "${out:?}/$tarball" "$out/$tarball.tar.gz"
+install -Dm755 "$bin" "$out/$tarball/phrasehook"
+strip "$out/$tarball/phrasehook"
+install -Dm644 -t "$out/$tarball" "$root/README.md" "$root/LICENSE-MIT" "$root/LICENSE-APACHE"
+tar -C "$out" --owner=0 --group=0 --numeric-owner -czf "$out/$tarball.tar.gz" "$tarball"
+rm -rf "${out:?}/$tarball"
 
 appdir=$out/AppDir
 rm -rf "$appdir"
@@ -115,5 +126,4 @@ rm -f "$image" "$image.zsync"
 (cd "$out" && APPIMAGE_EXTRACT_AND_RUN=1 ARCH=$arch "$appimagetool" "${args[@]}" "$appdir" "$image")
 
 APPIMAGE_EXTRACT_AND_RUN=1 "$image" --version
-(cd "$out" && sha256sum "$(basename "$image")" >"$image.sha256")
-echo "build.sh: built $image"
+echo "build.sh: built $out/$tarball.tar.gz and $image"
