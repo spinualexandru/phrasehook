@@ -1,7 +1,7 @@
 # Publishes the version in Cargo.toml as the GitHub release v<version>, tagging the commit it runs
-# on, with a tarball and an AppImage for each of x86_64 and aarch64. Run it by hand from the
-# Actions tab, after bumping the version (and adding its <release> entry to the AppStream
-# metainfo in packaging/appimage/).
+# on, with a tarball and an AppImage for each of x86_64 and aarch64 Linux, and a zip for each of
+# x86_64 and aarch64 Windows. Run it by hand from the Actions tab, after bumping the version (and
+# adding its <release> entry to the AppStream metainfo in packaging/appimage/).
 name: Release
 
 on:
@@ -64,7 +64,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
           DRAFT: ${{ inputs.draft }}
         run: |
-          files=(*.tar.gz *.AppImage *.AppImage.zsync)
+          files=(*.tar.gz *.AppImage *.AppImage.zsync *.zip *-setup.exe)
           sha256sum "${files[@]}" > SHA256SUMS
           args=(--target "$GITHUB_SHA" --title "phrasehook $VERSION" --generate-notes)
           if [ "$DRAFT" = true ]; then

@@ -1,10 +1,15 @@
-//! Audio server and microphone discovery through `pactl`.
+//! Audio server and microphone discovery: through `pactl` on Linux, and cpal on Windows.
 
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use crate::util::which;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +20,7 @@ pub struct AudioDevice {
     pub state: String,
 }
 
+#[cfg(unix)]
 /// Run a short helper command and capture its stdout, giving up after `timeout`.
 fn command_output(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut child = Command::new(program)
@@ -50,6 +56,7 @@ fn command_output(program: &str, args: &[&str], timeout: Duration) -> Option<Str
         .then(|| String::from_utf8_lossy(&out).into_owned())
 }
 
+#[cfg(unix)]
 pub(super) fn pipewire_socket_available() -> bool {
     let runtime = std::env::var("XDG_RUNTIME_DIR")
         .ok()
@@ -67,6 +74,7 @@ pub(super) fn pipewire_socket_available() -> bool {
     false
 }
 
+#[cfg(unix)]
 /// Return `(server_name, default_source_name)` via pactl if available.
 pub fn default_source_info() -> (Option<String>, Option<String>) {
     if which("pactl").is_none() {
@@ -88,6 +96,7 @@ pub fn default_source_info() -> (Option<String>, Option<String>) {
     (server, default_src)
 }
 
+#[cfg(unix)]
 fn parse_pactl_sources(out: &str, default_src: Option<&str>) -> Vec<AudioDevice> {
     let mut devices = Vec::new();
     let mut name = String::new();
@@ -129,6 +138,7 @@ fn parse_pactl_sources(out: &str, default_src: Option<&str>) -> Vec<AudioDevice>
     devices
 }
 
+#[cfg(unix)]
 /// List available microphone input sources across PipeWire/PulseAudio or ALSA.
 pub fn list_audio_devices() -> Vec<AudioDevice> {
     if which("pactl").is_some() {
@@ -144,17 +154,32 @@ pub fn list_audio_devices() -> Vec<AudioDevice> {
         }
     }
 
-    #[cfg(feature = "alsa")]
+    #[cfg(native_audio)]
     {
-        super::alsa::list_devices()
+        super::native::list_devices()
     }
-    #[cfg(not(feature = "alsa"))]
+    #[cfg(not(native_audio))]
     {
         Vec::new()
     }
 }
 
-#[cfg(test)]
+/// Return `(server_name, default_source_name)`: WASAPI, and the default input device.
+#[cfg(windows)]
+pub fn default_source_info() -> (Option<String>, Option<String>) {
+    (
+        Some("WASAPI".to_string()),
+        super::native::default_device_name(),
+    )
+}
+
+/// List the microphones WASAPI offers.
+#[cfg(windows)]
+pub fn list_audio_devices() -> Vec<AudioDevice> {
+    super::native::list_devices()
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

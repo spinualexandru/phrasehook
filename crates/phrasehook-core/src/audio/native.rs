@@ -1,6 +1,7 @@
-//! Optional ALSA capture backend (cargo feature `alsa`, implemented with cpal).
+//! Capture through cpal: WASAPI on Windows, and on Linux the optional ALSA backend (cargo
+//! feature `alsa`).
 //!
-//! This is the fallback for systems without `pw-cat` / `parec`, selected with
+//! On Linux it is the fallback for systems without `pw-cat` / `parec`, selected with
 //! `audio.backend = "alsa"`.
 
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
@@ -14,6 +15,9 @@ use super::{AudioChunks, AudioDevice};
 use crate::config::AudioConfig;
 use crate::util::StopFlag;
 
+/// What the capture runs on, for messages.
+const HOST: &str = if cfg!(windows) { "WASAPI" } else { "ALSA" };
+
 fn device_name(device: &cpal::Device) -> String {
     device
         .description()
@@ -22,7 +26,7 @@ fn device_name(device: &cpal::Device) -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
-/// List ALSA capture devices.
+/// List the capture devices cpal sees.
 pub fn list_devices() -> Vec<AudioDevice> {
     let host = cpal::default_host();
     let default_id = host.default_input_device().and_then(|d| d.id().ok());
@@ -47,11 +51,19 @@ pub fn list_devices() -> Vec<AudioDevice> {
         .collect()
 }
 
+/// The default input device's name, if there is one.
+#[cfg(windows)]
+pub fn default_device_name() -> Option<String> {
+    cpal::default_host()
+        .default_input_device()
+        .map(|device| device_name(&device))
+}
+
 fn find_device(host: &cpal::Host, wanted: &str) -> Result<cpal::Device> {
     if wanted.is_empty() || wanted == "default" {
         return host
             .default_input_device()
-            .ok_or_else(|| anyhow!("no default ALSA input device"));
+            .ok_or_else(|| anyhow!("no default {HOST} input device"));
     }
     let devices: Vec<cpal::Device> = host.input_devices()?.collect();
     let matches_exact = |d: &cpal::Device| {
@@ -66,7 +78,7 @@ fn find_device(host: &cpal::Host, wanted: &str) -> Result<cpal::Device> {
         .iter()
         .position(matches_exact)
         .or_else(|| devices.iter().position(matches_partial))
-        .ok_or_else(|| anyhow!("ALSA input device {wanted:?} not found"))?;
+        .ok_or_else(|| anyhow!("{HOST} input device {wanted:?} not found"))?;
     Ok(devices.into_iter().nth(position).expect("index in range"))
 }
 
@@ -183,7 +195,7 @@ where
         move |data: &[T], _: &cpal::InputCallbackInfo| chunker.push_interleaved(data),
         move |err: cpal::Error| match err.kind() {
             cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied => {
-                log::debug!("ALSA stream status: {err}");
+                log::debug!("{HOST} stream status: {err}");
             }
             _ => {
                 let _ = err_tx.send(err.to_string());
@@ -228,7 +240,8 @@ fn start_stream(
     stream.play()?;
 
     log::info!(
-        "Starting alsa capture (device={}, {}Hz{})",
+        "Starting {} capture (device={}, {}Hz{})",
+        super::Backend::NATIVE,
         cfg.device,
         cfg.sample_rate,
         if config.sample_rate == target_rate {
@@ -268,7 +281,7 @@ fn capture_thread(cfg: AudioConfig, stop: StopFlag, closed: StopFlag, tx: SyncSe
         if done() {
             break;
         }
-        log::warn!("ALSA stream error ({message}); reconnecting in {delay:.1}s...");
+        log::warn!("{HOST} stream error ({message}); reconnecting in {delay:.1}s...");
         stop.wait(Duration::from_secs_f64(delay));
         delay = (delay * 1.5).min(10.0);
     }
@@ -303,7 +316,7 @@ impl Drop for CpalCapture {
     }
 }
 
-/// Open a resilient ALSA microphone stream yielding mono float32 chunks.
+/// Open a resilient cpal microphone stream yielding mono float32 chunks.
 pub fn open(cfg: &AudioConfig, stop: StopFlag) -> AudioChunks {
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
     let closed = StopFlag::new();
@@ -312,10 +325,10 @@ pub fn open(cfg: &AudioConfig, stop: StopFlag) -> AudioChunks {
     let thread_stop = stop.clone();
     let thread_closed = closed.clone();
     let spawned = std::thread::Builder::new()
-        .name("hc-alsa-capture".to_string())
+        .name("hc-native-capture".to_string())
         .spawn(move || capture_thread(thread_cfg, thread_stop, thread_closed, tx));
     if let Err(err) = spawned {
-        log::error!("Failed to start ALSA capture thread: {err}");
+        log::error!("Failed to start {HOST} capture thread: {err}");
     }
 
     Box::new(CpalCapture { rx, stop, closed })

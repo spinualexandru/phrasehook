@@ -11,23 +11,46 @@ publish = false
 [features]
 default = []
 # ALSA capture through cpal (`audio.backend = "alsa"`); needs the ALSA development headers.
+# Windows always captures through cpal (WASAPI), with or without it.
 alsa = ["dep:cpal"]
 
 [dependencies]
 anyhow.workspace = true
 bzip2 = "0.6"
 chrono.workspace = true
-cpal = { version = "0.18.2", optional = true }
-libc.workspace = true
+interprocess = "2.4.11"
 log.workspace = true
+# 4.18 and later need Rust 1.89, newer than this workspace's rust-version.
+notify-rust = "~4.17"
 regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.11.3"
 sherpa-onnx = "2.0.3"
-signal-hook.workspace = true
 tar = "0.4"
 tempfile.workspace = true
 toml = "1.2.3"
 unicode-normalization = "0.1.26"
 ureq = "2"
+
+[target.'cfg(unix)'.dependencies]
+cpal = { version = "0.18.2", optional = true }
+libc.workspace = true
+signal-hook.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+cpal = "0.18.2"
+widestring = "1.2"
+windows-registry = "0.6.1"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    # CreateProcessW and OpenProcessToken are behind it, as is the control pipe's security.
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }

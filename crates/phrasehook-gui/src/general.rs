@@ -1,5 +1,5 @@
-//! The General page: whether the daemon runs in the background, as a systemd user service, and
-//! the audio and engine settings (`settings.rs`).
+//! The General page: whether the daemon runs in the background, as a systemd user service or a
+//! Windows startup entry, and the audio and engine settings (`settings.rs`).
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use phrasehook_core::config::find_config_path;
-use phrasehook_core::systemd::{
+use phrasehook_core::service::{
     SERVICE_NAME, daemon_executable, install_service, service_active_state, service_enabled,
-    service_path, set_service_enabled,
+    service_installed, set_service_enabled,
 };
 use rune::{El, ScrollSpec, Waker, col, rich, row, text};
 use rune_kit::{Kit, Switch, scroll_bar};
@@ -50,7 +50,7 @@ impl Systemd for UserSystemd {
     }
 
     fn set_enabled(&self, enabled: bool) -> Result<()> {
-        if !enabled || service_path().is_file() {
+        if !enabled || service_installed() {
             return set_service_enabled(enabled);
         }
         let path = find_config_path(self.config.as_deref());
@@ -313,7 +313,11 @@ fn service_card(service: &Service, k: &Kit) -> El {
         .child(text("Run in background").font(k.ty.ui).color(k.c.text_base))
         .child(
             rich(
-                "Listen for your phrases from login, as a systemd user service.",
+                if cfg!(windows) {
+                    "Listen for your phrases from login, as a Windows startup app."
+                } else {
+                    "Listen for your phrases from login, as a systemd user service."
+                },
                 Vec::new(),
             )
             .w_full()

@@ -425,6 +425,7 @@ fn audio_card(settings: &Settings, file: &ConfigFile, k: &Kit, layer: &mut Vec<E
     );
     let about = match devices {
         None => "Listing sources…",
+        Some([]) if cfg!(windows) => "No sources found: is a microphone connected and enabled?",
         Some([]) => "No sources found: is PipeWire or PulseAudio running?",
         Some(_) => "The microphone to listen to.",
     };

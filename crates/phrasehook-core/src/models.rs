@@ -3,8 +3,10 @@
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -110,10 +112,11 @@ fn download_file(url: &str, dest: &Path, mut progress: Progress) -> Result<()> {
     let parent = dest.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     // Deleted on drop unless persisted to `dest`; the mode `File::create` gives, after umask.
-    let mut out = tempfile::Builder::new()
-        .prefix(".dl-")
-        .permissions(fs::Permissions::from_mode(0o666))
-        .tempfile_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".dl-");
+    #[cfg(unix)]
+    builder.permissions(fs::Permissions::from_mode(0o666));
+    let mut out = builder.tempfile_in(parent)?;
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(60))
@@ -304,6 +307,14 @@ pub fn ensure_kws_model(
         );
     }
 
+    // Concurrent engines share the archive through verification, extraction and cleanup.
+    // Recheck after waiting so only the first caller installs the model.
+    static INSTALL: Mutex<()> = Mutex::new(());
+    let _install = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
+    if target_dir.join("tokens.txt").is_file() {
+        return resolve_local_kws_model(&target_dir, precision, Some(spec.name));
+    }
+
     fs::create_dir_all(&root)?;
     let archive_path = root.join(spec.archive_name);
     let result = (|| -> Result<()> {
@@ -352,7 +363,11 @@ pub fn ensure_silero_vad(
         );
     }
 
-    download_file(SILERO_VAD_URL, &vad_path, progress)?;
+    static INSTALL: Mutex<()> = Mutex::new(());
+    let _install = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
+    if !vad_file_ok(&vad_path) {
+        download_file(SILERO_VAD_URL, &vad_path, progress)?;
+    }
     Ok(vad_path)
 }
 

@@ -7,13 +7,14 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
+use crate::daemon::EXIT_ALREADY_RUNNING;
 use crate::util::{home_dir, shell_quote, which};
 
 pub const SERVICE_NAME: &str = "phrasehook.service";
 
 /// Captured result of a `systemctl --user` invocation.
 #[derive(Debug, Clone)]
-pub struct SystemctlOutput {
+pub struct ServiceOutput {
     pub success: bool,
     pub stdout: String,
     pub stderr: String,
@@ -29,6 +30,16 @@ pub fn systemd_user_dir() -> PathBuf {
 
 pub fn service_path() -> PathBuf {
     systemd_user_dir().join(SERVICE_NAME)
+}
+
+/// Whether the unit file exists.
+pub fn service_installed() -> bool {
+    service_path().is_file()
+}
+
+/// Where the unit lives, for messages.
+pub fn service_location() -> String {
+    service_path().display().to_string()
 }
 
 /// The `phrasehook` binary for the unit to run: the AppImage it runs from, if any; else the
@@ -128,6 +139,7 @@ pub fn render_service_unit(exe: &Path, config_path: Option<&Path>) -> String {
          ExecReload=/bin/kill -HUP $MAINPID\n\
          Restart=on-failure\n\
          RestartSec=3\n\
+         RestartPreventExitStatus={EXIT_ALREADY_RUNNING}\n\
          Environment=\"PATH={current_path}\"\n\
          \n\
          [Install]\n\
@@ -135,7 +147,7 @@ pub fn render_service_unit(exe: &Path, config_path: Option<&Path>) -> String {
     )
 }
 
-fn run_systemctl(args: &[&str], check: bool) -> Result<SystemctlOutput> {
+fn run_systemctl(args: &[&str], check: bool) -> Result<ServiceOutput> {
     if which("systemctl").is_none() {
         bail!("systemctl is not available on this system.");
     }
@@ -145,7 +157,7 @@ fn run_systemctl(args: &[&str], check: bool) -> Result<SystemctlOutput> {
         .stdin(Stdio::null())
         .output()
         .context("Failed to run systemctl")?;
-    let result = SystemctlOutput {
+    let result = ServiceOutput {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -169,7 +181,7 @@ pub fn install_service(
     config_path: Option<&Path>,
     enable: bool,
     start: bool,
-) -> Result<PathBuf> {
+) -> Result<String> {
     let unit_path = service_path();
     if let Some(parent) = unit_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -182,10 +194,10 @@ pub fn install_service(
         (true, true) => run_systemctl(&["enable", "--now", SERVICE_NAME], true)?,
         (true, false) => run_systemctl(&["enable", SERVICE_NAME], true)?,
         (false, true) => run_systemctl(&["start", SERVICE_NAME], true)?,
-        (false, false) => return Ok(unit_path),
+        (false, false) => return Ok(unit_path.display().to_string()),
     };
 
-    Ok(unit_path)
+    Ok(unit_path.display().to_string())
 }
 
 /// Disable, stop, and remove the user systemd service unit.
@@ -207,7 +219,7 @@ pub fn uninstall_service() -> Result<bool> {
 }
 
 /// Run start/stop/restart/reload/status via systemctl --user.
-pub fn service_action(action: &str) -> Result<SystemctlOutput> {
+pub fn service_action(action: &str) -> Result<ServiceOutput> {
     if action == "status" {
         return run_systemctl(&["status", "--no-pager", SERVICE_NAME], false);
     }

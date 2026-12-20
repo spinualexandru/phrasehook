@@ -96,6 +96,8 @@ pub enum AudioBackendPref {
     Pipewire,
     Pulse,
     Alsa,
+    /// Windows Audio Session API, the Windows capture path.
+    Wasapi,
 }
 
 impl AudioBackendPref {
@@ -105,6 +107,7 @@ impl AudioBackendPref {
             Self::Pipewire => "pipewire",
             Self::Pulse => "pulse",
             Self::Alsa => "alsa",
+            Self::Wasapi => "wasapi",
         }
     }
 }
@@ -112,7 +115,8 @@ impl AudioBackendPref {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AudioConfig {
-    /// Audio capture backend ('auto' prefers PipeWire -> PulseAudio -> ALSA).
+    /// Audio capture backend ('auto' prefers PipeWire -> PulseAudio -> ALSA on Linux, and is
+    /// WASAPI on Windows).
     pub backend: AudioBackendPref,
     /// Audio input source name/serial, or 'default' to follow the system default mic.
     pub device: String,

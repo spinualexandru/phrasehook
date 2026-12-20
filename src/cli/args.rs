@@ -11,7 +11,7 @@ use phrasehook_core::config::ConfigFormat;
 #[command(
     name = "phrasehook",
     version,
-    about = "Seamless local open-vocabulary wake word engine and daemon for Linux.",
+    about = "Seamless local open-vocabulary wake word engine and daemon for Linux and Windows.",
     arg_required_else_help = true
 )]
 pub(super) struct Cli {
@@ -46,7 +46,7 @@ pub(super) enum Command {
         #[arg(long, overrides_with = "download")]
         no_download: bool,
     },
-    /// Run the wake word daemon in the foreground (also used by systemd).
+    /// Run the wake word daemon in the foreground (also used by the background service).
     Run {
         #[command(flatten)]
         config: ConfigArg,
@@ -62,6 +62,9 @@ pub(super) enum Command {
         /// Enable debug logging.
         #[arg(short, long)]
         verbose: bool,
+        /// Also append the log to this file (the Windows service logs here).
+        #[arg(long, value_name = "FILE")]
+        log_file: Option<PathBuf>,
     },
     /// Test wake word detection live from your microphone or from a WAV file.
     Test {
@@ -88,7 +91,7 @@ pub(super) enum Command {
         #[command(flatten)]
         config: ConfigArg,
     },
-    /// List available Linux microphone input sources.
+    /// List available microphone input sources.
     Devices,
     /// Diagnose audio, models, config, and service health.
     Doctor {
@@ -119,7 +122,8 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: ModelCommand,
     },
-    /// Manage the systemd --user background service.
+    /// Manage the background service (a systemd --user unit on Linux, a login startup entry
+    /// on Windows).
     #[command(arg_required_else_help = true)]
     Service {
         #[command(subcommand)]
@@ -269,7 +273,7 @@ pub(super) enum ModelCommand {
 
 #[derive(Subcommand)]
 pub(super) enum ServiceCommand {
-    /// Install and enable the systemd --user service.
+    /// Install and enable the background service.
     Install {
         /// Bind service to a specific config file path.
         #[arg(short = 'c', long = "config", value_name = "PATH")]
@@ -283,17 +287,17 @@ pub(super) enum ServiceCommand {
         #[arg(long, overrides_with = "start")]
         no_start: bool,
     },
-    /// Stop, disable, and remove the systemd --user service.
+    /// Stop, disable, and remove the background service.
     Uninstall,
-    /// Start phrasehook.service.
+    /// Start the background service.
     Start,
-    /// Stop phrasehook.service.
+    /// Stop the background service.
     Stop,
-    /// Restart phrasehook.service.
+    /// Restart the background service.
     Restart,
-    /// Show systemctl --user status for phrasehook.service.
+    /// Show the background service's status.
     Status,
-    /// View journalctl logs for phrasehook.service.
+    /// View the background service's logs (journalctl on Linux, its log file on Windows).
     Logs {
         /// Number of log lines.
         #[arg(short = 'n', long, default_value_t = 50)]

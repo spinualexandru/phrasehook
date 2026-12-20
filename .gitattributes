@@ -1,0 +1,2 @@
+# Keep the embedded defaults consistent with the TOML editor's LF output.
+crates/phrasehook-core/src/config/default*.toml text eol=lf

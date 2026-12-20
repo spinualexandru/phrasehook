@@ -1,0 +1,5 @@
+# sherpa-onnx's prebuilt Windows libraries are built against the static C runtime (/MT), so the
+# Rust side links it statically too: one C runtime in the process (two would mean two heaps), and
+# no Visual C++ redistributable needed to run the binaries.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

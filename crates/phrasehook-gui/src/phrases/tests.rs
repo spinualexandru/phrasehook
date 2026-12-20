@@ -64,7 +64,8 @@ fn the_file_s_rules_are_listed_and_nothing_is_unsaved() {
     assert_eq!(editor.rules.len(), 2);
     assert_eq!(editor.rules[0].phrase.text, "Hey, {{name}}");
     assert!(!editor.is_dirty());
-    let path = dir.path().join("config.toml").display().to_string();
+    // Shown from `~` when the temporary directory is under home, as on Windows.
+    let path = super::shown(&dir.path().join("config.toml"));
     assert_eq!(editor.check().0, Status::Path(path));
     assert!(rt.find(&format!("{}/phrase", rule(&rt, 1))).is_some());
 }
@@ -412,7 +413,12 @@ fn variables_are_added_offered_and_saved() {
         saved.contains("\n[vars]\nproject = \"phrasehook\"\n"),
         "{saved}"
     );
-    assert!(saved.contains("{{hostname}}' {{project}}\""), "{saved}");
+    let end = if cfg!(windows) {
+        "{{hostname}}') {{project}}\""
+    } else {
+        "{{hostname}}' {{project}}\""
+    };
+    assert!(saved.contains(end), "{saved}");
 
     press(&mut rt, &format!("{var}/remove"));
     press(&mut rt, "save");

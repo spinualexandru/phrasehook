@@ -1,37 +1,55 @@
 //! Microphone capture: backend selection, live streams, device discovery and WAV input.
 
-#[cfg(feature = "alsa")]
-mod alsa;
 mod devices;
+#[cfg(native_audio)]
+mod native;
+#[cfg(unix)]
 mod subprocess;
 mod wav;
 
 use anyhow::{Result, bail};
 
 use crate::config::{AudioBackendPref, AudioConfig};
-use crate::util::{StopFlag, which};
+use crate::util::StopFlag;
+#[cfg(unix)]
+use crate::util::which;
 
 pub use devices::{AudioDevice, default_source_info, list_audio_devices};
 pub use wav::read_wav_mono_float32;
 
+#[cfg(unix)]
 use subprocess::{CaptureTool, SubprocessCapture};
 
 /// The capture backend actually in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
+    #[cfg(unix)]
     Pipewire,
+    #[cfg(unix)]
     Pulse,
-    #[cfg(feature = "alsa")]
+    #[cfg(all(unix, native_audio))]
     Alsa,
+    #[cfg(windows)]
+    Wasapi,
 }
 
 impl Backend {
+    /// The cpal backend this platform has, if this build includes it.
+    #[cfg(all(unix, native_audio))]
+    pub const NATIVE: Self = Self::Alsa;
+    #[cfg(windows)]
+    pub const NATIVE: Self = Self::Wasapi;
+
     pub fn as_str(&self) -> &'static str {
         match self {
+            #[cfg(unix)]
             Self::Pipewire => "pipewire",
+            #[cfg(unix)]
             Self::Pulse => "pulse",
-            #[cfg(feature = "alsa")]
+            #[cfg(all(unix, native_audio))]
             Self::Alsa => "alsa",
+            #[cfg(windows)]
+            Self::Wasapi => "wasapi",
         }
     }
 }
@@ -45,12 +63,12 @@ impl std::fmt::Display for Backend {
 /// A live stream of mono float32 audio chunks.
 pub type AudioChunks = Box<dyn Iterator<Item = Vec<f32>> + Send>;
 
-#[cfg(feature = "alsa")]
+#[cfg(all(unix, native_audio))]
 fn alsa_backend() -> Result<Backend> {
     Ok(Backend::Alsa)
 }
 
-#[cfg(not(feature = "alsa"))]
+#[cfg(all(unix, not(native_audio)))]
 fn alsa_backend() -> Result<Backend> {
     bail!(
         "Audio backend 'alsa' is not included in this build. \
@@ -60,6 +78,7 @@ fn alsa_backend() -> Result<Backend> {
 
 /// Resolve the capture backend: the configured one, or the best available for `auto`
 /// (PipeWire, then PulseAudio, then ALSA).
+#[cfg(unix)]
 pub fn detect_audio_backend(preferred: AudioBackendPref) -> Result<Backend> {
     match preferred {
         AudioBackendPref::Pipewire => {
@@ -75,6 +94,7 @@ pub fn detect_audio_backend(preferred: AudioBackendPref) -> Result<Backend> {
             Ok(Backend::Pulse)
         }
         AudioBackendPref::Alsa => alsa_backend(),
+        AudioBackendPref::Wasapi => bail!("Audio backend 'wasapi' is only available on Windows."),
         AudioBackendPref::Auto => {
             if which("pw-cat").is_some() && devices::pipewire_socket_available() {
                 Ok(Backend::Pipewire)
@@ -92,16 +112,32 @@ pub fn detect_audio_backend(preferred: AudioBackendPref) -> Result<Backend> {
     }
 }
 
+/// Resolve the capture backend: WASAPI, the only one Windows has.
+#[cfg(windows)]
+pub fn detect_audio_backend(preferred: AudioBackendPref) -> Result<Backend> {
+    match preferred {
+        AudioBackendPref::Auto | AudioBackendPref::Wasapi => Ok(Backend::Wasapi),
+        other => bail!(
+            "Audio backend '{}' is not available on Windows; use 'auto' or 'wasapi'.",
+            other.as_str()
+        ),
+    }
+}
+
 /// Open a resilient live microphone stream yielding mono float32 chunks.
 ///
 /// The iterator ends once `stop` is set.
 pub fn open_microphone(cfg: &AudioConfig, stop: StopFlag) -> Result<(Backend, AudioChunks)> {
     let backend = detect_audio_backend(cfg.backend)?;
     let chunks: AudioChunks = match backend {
+        #[cfg(unix)]
         Backend::Pipewire => Box::new(SubprocessCapture::new(CaptureTool::PwCat, cfg, stop)),
+        #[cfg(unix)]
         Backend::Pulse => Box::new(SubprocessCapture::new(CaptureTool::Parec, cfg, stop)),
-        #[cfg(feature = "alsa")]
-        Backend::Alsa => alsa::open(cfg, stop),
+        #[cfg(all(unix, native_audio))]
+        Backend::Alsa => native::open(cfg, stop),
+        #[cfg(windows)]
+        Backend::Wasapi => native::open(cfg, stop),
     };
     Ok((backend, chunks))
 }
