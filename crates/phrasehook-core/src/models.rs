@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -306,6 +307,14 @@ pub fn ensure_kws_model(
         );
     }
 
+    // Concurrent engines share the archive through verification, extraction and cleanup.
+    // Recheck after waiting so only the first caller installs the model.
+    static INSTALL: Mutex<()> = Mutex::new(());
+    let _install = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
+    if target_dir.join("tokens.txt").is_file() {
+        return resolve_local_kws_model(&target_dir, precision, Some(spec.name));
+    }
+
     fs::create_dir_all(&root)?;
     let archive_path = root.join(spec.archive_name);
     let result = (|| -> Result<()> {
@@ -354,7 +363,11 @@ pub fn ensure_silero_vad(
         );
     }
 
-    download_file(SILERO_VAD_URL, &vad_path, progress)?;
+    static INSTALL: Mutex<()> = Mutex::new(());
+    let _install = INSTALL.lock().unwrap_or_else(|err| err.into_inner());
+    if !vad_file_ok(&vad_path) {
+        download_file(SILERO_VAD_URL, &vad_path, progress)?;
+    }
     Ok(vad_path)
 }
 
