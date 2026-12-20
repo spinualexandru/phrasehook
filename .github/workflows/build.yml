@@ -42,6 +42,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: dist-${{ matrix.arch }}
+      # The cached build script can point at native libraries pruned from target/.
+      # Sherpa also treats an empty lib directory as a complete extraction.
+      - name: Refresh Sherpa native libraries
+        run: |
+          cargo clean --locked --release -p sherpa-onnx-sys
+          rm -rf target/sherpa-onnx-prebuilt
       - name: Import the signing key
         env:
           GPG_KEY: ${{ secrets.APPIMAGE_GPG_KEY }}
