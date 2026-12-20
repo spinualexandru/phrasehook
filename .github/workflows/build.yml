@@ -1,11 +1,15 @@
 # Builds the release tarballs and AppImages on Ubuntu 22.04 (their glibc floor) and checks that
-# they start on newer distributions. release.yml calls it to build what it publishes.
+# they start on newer distributions, and the Windows zips and installers on x86_64 and ARM64
+# Windows. release.yml calls it to build what it publishes.
 name: Build
 
 on:
   pull_request:
     paths:
       - "packaging/**"
+      - "crates/phrasehookw/**"
+      - "build.rs"
+      - "assets/brand/icons/phrasehook.ico"
       - ".github/workflows/build.yml"
       - ".github/workflows/release.yml"
       - "Cargo.lock"
@@ -38,6 +42,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: dist-${{ matrix.arch }}
+      # The cached build script can point at native libraries pruned from target/.
+      # Sherpa also treats an empty lib directory as a complete extraction.
+      - name: Refresh Sherpa native libraries
+        run: |
+          cargo clean --locked --release -p sherpa-onnx-sys
+          rm -rf target/sherpa-onnx-prebuilt
       - name: Import the signing key
         env:
           GPG_KEY: ${{ secrets.APPIMAGE_GPG_KEY }}
@@ -57,6 +67,147 @@ jobs:
             target/dist/*.tar.gz
             target/dist/*.AppImage
             target/dist/*.AppImage.zsync
+          if-no-files-found: error
+
+  # The Windows zip, built natively on each architecture, after the workspace's tests pass there.
+  windows:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-2025
+          - arch: aarch64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust
+        run: |
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            $target = "${{ matrix.arch }}-pc-windows-msvc"
+            Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$target/rustup-init.exe" -OutFile rustup-init.exe
+            ./rustup-init.exe -y --profile minimal --default-toolchain stable
+            "$env:USERPROFILE\.cargo\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: dist-windows-${{ matrix.arch }}
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build
+        # Fetches the pinned, checksummed Inno Setup for the installer.
+        run: packaging/windows/build.ps1 -InstallInnoSetup
+      - name: Start the zip's binary
+        run: |
+          $zip = Get-ChildItem target/dist/phrasehook-*-pc-windows-msvc.zip | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath smoke
+          $exe = Get-ChildItem smoke -Recurse -Filter phrasehook.exe | Select-Object -First 1
+          & $exe.FullName --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe.FullName --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check installer PATH and startup handling
+        run: |
+          $setup = Get-ChildItem target/dist/phrasehook-*-setup.exe | Select-Object -First 1
+          $dir = "$env:LOCALAPPDATA\Programs\phrasehook"
+          $currentUser = [Microsoft.Win32.Registry]::CurrentUser
+          $environment = $currentUser.CreateSubKey('Environment')
+          $runKey = $currentUser.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+          $basePath = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames') + ';%LOCALAPPDATA%\phrasehook smoke tools;'
+          $setupLog = Join-Path $env:RUNNER_TEMP 'phrasehook-setup.log'
+          $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'phrasehook.lnk'
+
+          function Install-Phrasehook($tasks) {
+            # WaitForExit waits for Setup alone, even if it restarts the daemon.
+            $p = Start-Process $setup.FullName -PassThru -ArgumentList ($silent + "/TASKS=$tasks" + ('/LOG="{0}"' -f $setupLog))
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { Get-Content $setupLog; throw "Setup failed ($($p.ExitCode))" }
+          }
+
+          function Uninstall-Phrasehook {
+            # Wait for the uninstaller's child process to finish removing the files.
+            $p = Start-Process "$dir\unins000.exe" -Wait -PassThru -ArgumentList $silent
+            if ($p.ExitCode -ne 0) { throw "Uninstall failed ($($p.ExitCode))" }
+            if (Test-Path "$dir\phrasehook.exe") { throw "Uninstall left the executable" }
+            if (Test-Path $shortcut) { throw "Uninstall left the shortcut" }
+          }
+
+          function Assert-UserPath($expected, $kind) {
+            $actual = $environment.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+            if ($actual -cne $expected -or $environment.GetValueKind('Path') -ne $kind) {
+              throw "Unexpected user PATH. Expected $kind '$expected', got '$actual'"
+            }
+          }
+
+          # A preexisting entry survives both task choices and uninstall.
+          $preexistingPath = "$basePath;$dir;$dir\"
+          $environment.SetValue('Path', $preexistingPath, 'String')
+          Install-Phrasehook 'desktopicon'
+          Assert-UserPath $preexistingPath 'String'
+          & "$dir\phrasehook.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path $shortcut)) { throw "No Start menu shortcut" }
+
+          $otherLauncher = '"{0}-other\phrasehookw.exe" run --config "{0}\config.toml" --log-file "{0}\daemon.log"' -f $dir
+          $runKey.SetValue('phrasehook', $otherLauncher, 'String')
+          Install-Phrasehook 'path'
+          Assert-UserPath $preexistingPath 'String'
+          if (Select-String -Path $setupLog -SimpleMatch 'phrasehook status:' -Quiet) {
+            throw "Setup treated a Run command's argument as its executable"
+          }
+
+          $runKey.SetValue('phrasehook', ('"{0}\helper.exe" run' -f $dir), 'String')
+          Install-Phrasehook 'desktopicon'
+          Assert-UserPath $preexistingPath 'String'
+          if (Select-String -Path $setupLog -SimpleMatch 'phrasehook status:' -Quiet) {
+            throw "Setup treated a different executable in the install directory as phrasehook"
+          }
+
+          $nestedLauncher = '"{0}\nested\phrasehookw.exe" run' -f $dir
+          $runKey.SetValue('phrasehook', $nestedLauncher, 'String')
+          Uninstall-Phrasehook
+          Assert-UserPath $preexistingPath 'String'
+          if ($runKey.GetValue('phrasehook') -cne $nestedLauncher) {
+            throw "Uninstall removed a Run entry for a nested launcher"
+          }
+
+          # Deselecting PATH removes one owned entry and keeps a duplicate added afterwards.
+          $environment.SetValue('Path', $basePath, 'String')
+          Install-Phrasehook 'path'
+          Assert-UserPath "$basePath;$dir" 'String'
+          $laterEntry = 'C:\added after setup'
+          $environment.SetValue('Path', "$basePath;$dir;$laterEntry;$dir", 'String')
+          $runKey.SetValue('phrasehook', ('"{0}\PHRASEHOOKW.EXE" run' -f $dir), 'String')
+          Install-Phrasehook 'desktopicon'
+          Assert-UserPath "$basePath;$laterEntry;$dir" 'String'
+          if (-not (Select-String -Path $setupLog -SimpleMatch 'phrasehook status:' -Quiet)) {
+            throw "Setup ignored the installed launcher in the Run entry"
+          }
+
+          # A checked upgrade retains ownership, and uninstall preserves later PATH edits.
+          $environment.SetValue('Path', $basePath, 'ExpandString')
+          Install-Phrasehook 'path'
+          Install-Phrasehook 'path'
+          Assert-UserPath "$basePath;$dir" 'ExpandString'
+          $environment.SetValue('Path', "$basePath;$dir;$laterEntry", 'ExpandString')
+          $fallback = "$dir\phrasehook.exe"
+          if ($fallback -match '\s') { $fallback = '"{0}"' -f $fallback }
+          $runKey.SetValue('phrasehook', "$fallback run", 'String')
+          Uninstall-Phrasehook
+          Assert-UserPath "$basePath;$laterEntry" 'ExpandString'
+          if ($null -ne $runKey.GetValue('phrasehook')) {
+            throw "Uninstall left the Run entry for the fallback executable"
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows-${{ matrix.arch }}
+          path: |
+            target/dist/*.zip
+            target/dist/*-setup.exe
           if-no-files-found: error
 
   smoke:

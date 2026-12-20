@@ -117,7 +117,12 @@ fn the_starter_config_loads_as_its_two_rules() {
                 enabled: false,
                 phrase: "Bye, {{name}}".into(),
                 actions: vec![Action::Command(
-                    "ydotool type 'Bye from {{hostname}}'".into()
+                    if cfg!(windows) {
+                        "(New-Object -ComObject WScript.Shell).SendKeys('Bye from {{hostname}}')"
+                    } else {
+                        "ydotool type 'Bye from {{hostname}}'"
+                    }
+                    .into()
                 )],
                 hidden: vec![],
             },
@@ -347,6 +352,8 @@ fn saving_refuses_to_overwrite_an_outside_edit() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), outside);
 }
 
+// Windows symlinks need Developer Mode or an elevated process.
+#[cfg(unix)]
 #[test]
 fn saving_through_a_symlink_keeps_the_link() {
     let dir = tempfile::tempdir().unwrap();

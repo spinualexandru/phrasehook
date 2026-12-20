@@ -406,6 +406,13 @@ pub fn run(config: Option<PathBuf>, rune_args: Vec<String>) {
         // Closing hides the window into the tray, and lets go of the GPU while it waits there.
         app = app.keep_running().release_gpu_when_closed();
     }
+    // The window's and the taskbar's icon: the one phrasehook.exe embeds (its build script);
+    // and the identity that ties the window to the installer's Start menu shortcut.
+    #[cfg(windows)]
+    {
+        rune::set_app_icon_resource(1);
+        phrasehook_core::util::set_app_user_model_id();
+    }
     app.run();
 }
 

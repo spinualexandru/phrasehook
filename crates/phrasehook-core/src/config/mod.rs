@@ -19,9 +19,17 @@ pub use schema::{
 };
 
 /// Starter config written by `phrasehook init`.
+#[cfg(unix)]
 pub const DEFAULT_TOML_CONFIG: &str = include_str!("default.toml");
+/// Starter config written by `phrasehook init`, with a PowerShell example command.
+#[cfg(windows)]
+pub const DEFAULT_TOML_CONFIG: &str = include_str!("default.windows.toml");
 /// JSON flavour of the starter config.
+#[cfg(unix)]
 pub const DEFAULT_JSON_CONFIG: &str = include_str!("default.json");
+/// JSON flavour of the Windows starter config.
+#[cfg(windows)]
+pub const DEFAULT_JSON_CONFIG: &str = include_str!("default.windows.json");
 
 /// Resolve the active configuration file path.
 pub fn find_config_path(explicit: Option<&Path>) -> PathBuf {
@@ -75,6 +83,12 @@ impl ConfigFormat {
 /// Load and validate an AppConfig from TOML or JSON.
 pub fn load_config(path: Option<&Path>) -> Result<(AppConfig, PathBuf)> {
     let cfg_path = find_config_path(path);
+    let cfg = load_config_file(&cfg_path)?;
+    Ok((cfg, cfg_path))
+}
+
+/// Load a config from an already resolved path.
+pub(crate) fn load_config_file(cfg_path: &Path) -> Result<AppConfig> {
     if !cfg_path.is_file() {
         bail!(
             "Config file not found at {}. Run 'phrasehook init' to create one.",
@@ -82,10 +96,9 @@ pub fn load_config(path: Option<&Path>) -> Result<(AppConfig, PathBuf)> {
         );
     }
 
-    let raw_text = std::fs::read_to_string(&cfg_path)
+    let raw_text = std::fs::read_to_string(cfg_path)
         .with_context(|| format!("Failed to read {}", cfg_path.display()))?;
-    let parsed = ConfigFormat::detect(&cfg_path, &raw_text).parse(&raw_text);
-
-    let cfg = parsed.map_err(|err| anyhow!("Invalid config {}: {err}", cfg_path.display()))?;
-    Ok((cfg, cfg_path))
+    ConfigFormat::detect(cfg_path, &raw_text)
+        .parse(&raw_text)
+        .map_err(|err| anyhow!("Invalid config {}: {err}", cfg_path.display()))
 }
