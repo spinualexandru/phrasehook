@@ -31,6 +31,7 @@ pub const SERVICE_NAME: &str = "phrasehook";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const NOT_INSTALLED: &str = "phrasehook is not installed as a service.";
 
 /// `StartupApproved` values: the first byte says whether the entry is on (even) or off (odd);
 /// the rest is when it was turned off, which Task Manager shows and nothing else needs.
@@ -210,11 +211,10 @@ fn spawn_detached(command_line: &str, flags: u32) -> std::io::Result<()> {
 }
 
 /// Start the installed entry's command line, away from this process's console and job.
-fn start_daemon() -> Result<()> {
+fn start_daemon(line: String) -> Result<()> {
     if daemon_running() {
         return Ok(());
     }
-    let line = installed_command_line().context("phrasehook is not installed as a service.")?;
     std::fs::create_dir_all(paths::logs_dir())?;
     // Leave a job the caller runs in (a terminal may kill its jobs when it closes), where the
     // job allows it.
@@ -222,10 +222,16 @@ fn start_daemon() -> Result<()> {
     spawn_detached(&line, flags | CREATE_BREAKAWAY_FROM_JOB)
         .or_else(|_| spawn_detached(&line, flags))
         .with_context(|| format!("Failed to start {}", split_command_line(&line).0))?;
+    wait_for_startup(wait_until_running)
+}
+
+fn wait_for_startup(wait: impl FnOnce(bool, Duration) -> bool) -> Result<()> {
     // Loading the models takes a moment before the pipe answers.
-    if !wait_until_running(true, Duration::from_secs(15)) {
-        log::warn!(
-            "The daemon has not answered yet; see `phrasehook service logs` ({}).",
+    let timeout = Duration::from_secs(15);
+    if !wait(true, timeout) {
+        bail!(
+            "The daemon did not answer within {} seconds. See `phrasehook service logs` ({}).",
+            timeout.as_secs(),
             log_path().display()
         );
     }
@@ -261,6 +267,19 @@ fn stop_daemon() -> Result<()> {
         process.wait(Duration::from_secs(5));
     }
     Ok(())
+}
+
+/// Check the startup entry before stopping a possibly manual foreground daemon.
+fn restart_daemon(
+    command_line: Option<String>,
+    stop: impl FnOnce() -> Result<()>,
+    start: impl FnOnce(String) -> Result<()>,
+) -> Result<()> {
+    let line = command_line
+        .filter(|line| !split_command_line(line).0.is_empty())
+        .context(NOT_INSTALLED)?;
+    stop()?;
+    start(line)
 }
 
 /// The daemon's processes, to wait for.
@@ -429,15 +448,16 @@ pub fn install_service(
             exe.display()
         );
     }
+    let line = render_command_line(exe, config_path);
     CURRENT_USER
         .create(RUN_KEY)?
-        .set_string(SERVICE_NAME, render_command_line(exe, config_path))
+        .set_string(SERVICE_NAME, &line)
         .context("Failed to write the startup entry")?;
     set_approved(enable)?;
     if start {
         // Run the command line just written, not an older daemon.
         stop_daemon()?;
-        start_daemon()?;
+        start_daemon(line)?;
     }
     Ok(service_location())
 }
@@ -469,12 +489,11 @@ fn remove_value(path: &str) -> Result<()> {
 /// Run start/stop/restart/reload/status, the way `systemctl --user` would.
 pub fn service_action(action: &str) -> Result<ServiceOutput> {
     match action {
-        "start" => start_daemon().map(|()| ServiceOutput::ok("")),
+        "start" => start_daemon(installed_command_line().context(NOT_INSTALLED)?)
+            .map(|()| ServiceOutput::ok("")),
         "stop" => stop_daemon().map(|()| ServiceOutput::ok("")),
-        "restart" => {
-            stop_daemon()?;
-            start_daemon().map(|()| ServiceOutput::ok(""))
-        }
+        "restart" => restart_daemon(installed_command_line(), stop_daemon, start_daemon)
+            .map(|()| ServiceOutput::ok("")),
         "reload" => {
             let res = control::send(ControlCommand::Reload, None, Duration::from_secs(10))?;
             let message = res.message.or(res.error).unwrap_or_default();
@@ -526,12 +545,10 @@ fn status_text() -> String {
 
 /// Run the daemon at every login and start it now, or stop it and keep it from starting.
 pub fn set_service_enabled(enabled: bool) -> Result<()> {
-    if !service_installed() {
-        bail!("phrasehook is not installed as a service.");
-    }
+    let line = installed_command_line().context(NOT_INSTALLED)?;
     set_approved(enabled)?;
     if enabled {
-        start_daemon()
+        start_daemon(line)
     } else {
         stop_daemon()
     }
@@ -591,7 +608,61 @@ pub fn show_service_logs(lines: u32, follow: bool) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
+
+    #[test]
+    fn startup_timeout_returns_an_error_with_log_location() {
+        let err = wait_for_startup(|running, timeout| {
+            assert!(running);
+            assert_eq!(timeout, Duration::from_secs(15));
+            false
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("did not answer within 15 seconds"));
+        assert!(err.contains("phrasehook service logs"));
+        assert!(err.contains(&log_path().display().to_string()));
+    }
+
+    #[test]
+    fn startup_succeeds_when_daemon_answers() {
+        wait_for_startup(|_, _| true).unwrap();
+    }
+
+    #[test]
+    fn restart_without_an_installed_command_does_not_stop_the_daemon() {
+        for line in [None, Some(" \t".to_string())] {
+            let err = restart_daemon(
+                line,
+                || panic!("a running daemon must be left alone"),
+                |_| panic!("there is no command to start"),
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), NOT_INSTALLED);
+        }
+    }
+
+    #[test]
+    fn restart_stops_then_starts_the_installed_command() {
+        let line = r#""C:\Program Files\phrasehook\phrasehookw.exe" run --log-file x"#;
+        let calls = RefCell::new(Vec::new());
+        restart_daemon(
+            Some(line.to_string()),
+            || {
+                calls.borrow_mut().push("stop");
+                Ok(())
+            },
+            |command| {
+                assert_eq!(command, line);
+                calls.borrow_mut().push("start");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.into_inner(), ["stop", "start"]);
+    }
 
     #[test]
     fn command_line_splits_like_windows() {

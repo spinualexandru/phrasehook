@@ -165,6 +165,20 @@ fn daemon_control_socket_and_hot_reload() {
     assert!(!rel_bad.ok);
     assert_eq!(triggers(), 2);
 
+    // Platform-incompatible capture must leave both the engine and audio config active.
+    let unsupported = if cfg!(windows) { "pipewire" } else { "wasapi" };
+    std::fs::write(
+        &cfg_path,
+        format!("[audio]\nbackend = \"{unsupported}\"\ndevice = \"other\"\n{ONE_PHRASE}"),
+    )
+    .unwrap();
+    let rel_audio = send(Command::Reload, &sock_path);
+    assert!(!rel_audio.ok);
+    assert!(rel_audio.message.unwrap().contains(unsupported));
+    let st = send(Command::Status, &sock_path).status.unwrap();
+    assert_eq!(st.triggers, 2);
+    assert_eq!(st.audio_device, "default");
+
     // Unknown commands and malformed requests are reported, not fatal
     let unknown = send_raw(r#"{"command": "frobnicate"}"#, &sock_path);
     assert_eq!(unknown["ok"], false);
@@ -241,6 +255,62 @@ fn stop_is_answered_and_ends_the_server_under_load() {
             poller.join().unwrap();
         }
         daemon.shutdown();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_control_server_stops_after_socket_unlink() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::mpsc;
+
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, ONE_PHRASE).unwrap();
+        let sock_path = socket_path(dir.path());
+        let daemon = WakeWordDaemon::new(DaemonOptions {
+            config_path: Some(cfg_path),
+            socket_path: Some(sock_path.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let server = daemon.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || done_tx.send(server.run_control_server()));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if control::send(
+                Command::Status,
+                Some(&sock_path),
+                Duration::from_millis(200),
+            )
+            .is_ok_and(|response| response.ok)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "control socket did not answer");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        std::fs::remove_file(&sock_path).unwrap();
+        let replacement = replace.then(|| UnixListener::bind(&sock_path).unwrap());
+        daemon.stop();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown must not depend on connecting to the socket path")
+            .unwrap();
+        thread.join().unwrap().unwrap();
+        daemon.shutdown();
+        if replacement.is_some() {
+            assert!(
+                UnixStream::connect(&sock_path).is_ok(),
+                "replacement socket was removed"
+            );
+        } else {
+            assert!(!sock_path.exists());
+        }
     }
 }
 

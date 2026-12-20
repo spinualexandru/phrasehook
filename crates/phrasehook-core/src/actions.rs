@@ -186,9 +186,29 @@ fn spawn_quiet(program: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Play a WAV file at `volume` through the system's own player, without blocking.
+/// Live capture must keep up with the microphone. Offline tests can wait for each
+/// sound, since the process may exit as soon as the last action returns.
+#[derive(Clone, Copy)]
+enum Playback {
+    Live,
+    Offline,
+}
+
 #[cfg(windows)]
-fn play_sound_file(path: &Path, volume: f64) {
+impl Playback {
+    fn play(self, sound: impl FnOnce() + Send + 'static) {
+        match self {
+            Self::Live => {
+                std::thread::spawn(sound);
+            }
+            Self::Offline => sound(),
+        }
+    }
+}
+
+/// Play a WAV file at `volume` through the system's own player.
+#[cfg(windows)]
+fn play_sound_file(path: &Path, volume: f64, playback: Playback) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
 
     if !path.is_file() {
@@ -210,9 +230,8 @@ fn play_sound_file(path: &Path, volume: f64) {
             return;
         }
     };
-    // Synchronous play on a thread of its own: an asynchronous one would need the buffer to
-    // outlive this call.
-    std::thread::spawn(move || {
+    // SND_SYNC keeps playback within the lifetime of the captured WAV buffer.
+    playback.play(move || {
         // SAFETY: `wav` is a complete WAV image that stays alive until PlaySoundW returns.
         let played = unsafe {
             PlaySoundW(
@@ -228,7 +247,7 @@ fn play_sound_file(path: &Path, volume: f64) {
 }
 
 #[cfg(unix)]
-fn play_sound_file(path: &Path, volume: f64) {
+fn play_sound_file(path: &Path, volume: f64, _playback: Playback) {
     if !path.is_file() {
         log::warn!("Sound file not found: {}", path.display());
         return;
@@ -764,6 +783,25 @@ pub fn execute_event_actions(
     feedback: Option<&FeedbackConfig>,
     dry_run: bool,
 ) -> Vec<RenderedAction> {
+    execute_actions(event, feedback, dry_run, Playback::Live)
+}
+
+/// Execute actions for an offline recording, finishing in-process audio before returning.
+/// On Unix the external player continues independently after the CLI exits.
+pub fn execute_offline_actions(
+    event: &DetectionEvent,
+    feedback: Option<&FeedbackConfig>,
+    dry_run: bool,
+) -> Vec<RenderedAction> {
+    execute_actions(event, feedback, dry_run, Playback::Offline)
+}
+
+fn execute_actions(
+    event: &DetectionEvent,
+    feedback: Option<&FeedbackConfig>,
+    dry_run: bool,
+    playback: Playback,
+) -> Vec<RenderedAction> {
     let ctx = build_template_context(event);
     let rendered_list = render_actions(event, feedback, &ctx);
     if dry_run {
@@ -789,7 +827,7 @@ pub fn execute_event_actions(
             ActionType::Notify => run_notify_action(item, &ctx),
             ActionType::Sound => {
                 resolve_sound_file(item.rendered_command.as_deref().unwrap_or("chime"))
-                    .map(|path| play_sound_file(&path, item.action.volume))
+                    .map(|path| play_sound_file(&path, item.action.volume, playback))
             }
             ActionType::Webhook => run_webhook_action(item, &ctx),
         };
@@ -804,6 +842,14 @@ pub fn execute_event_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_playback_finishes_before_returning() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Playback::Offline.play(move || tx.send(std::thread::current().id()).unwrap());
+        assert_eq!(rx.try_recv().unwrap(), std::thread::current().id());
+    }
 
     #[test]
     fn iso_timestamp_is_rfc3339_utc() {

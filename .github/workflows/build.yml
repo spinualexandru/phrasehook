@@ -109,26 +109,99 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $exe.FullName --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Install, check and uninstall
+      - name: Check installer PATH and startup handling
         run: |
           $setup = Get-ChildItem target/dist/phrasehook-*-setup.exe | Select-Object -First 1
           $dir = "$env:LOCALAPPDATA\Programs\phrasehook"
-          # WaitForExit waits for Setup alone; Start-Process -Wait would wait for its children too.
-          $p = Start-Process $setup.FullName -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/LOG=setup.log'
-          $p.WaitForExit()
-          if ($p.ExitCode -ne 0) { Get-Content setup.log; throw "Setup failed ($($p.ExitCode))" }
+          $currentUser = [Microsoft.Win32.Registry]::CurrentUser
+          $environment = $currentUser.CreateSubKey('Environment')
+          $runKey = $currentUser.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+          $basePath = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames') + ';%LOCALAPPDATA%\phrasehook smoke tools;'
+          $setupLog = Join-Path $env:RUNNER_TEMP 'phrasehook-setup.log'
+          $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'phrasehook.lnk'
+
+          function Install-Phrasehook($tasks) {
+            # WaitForExit waits for Setup alone, even if it restarts the daemon.
+            $p = Start-Process $setup.FullName -PassThru -ArgumentList ($silent + "/TASKS=$tasks" + ('/LOG="{0}"' -f $setupLog))
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { Get-Content $setupLog; throw "Setup failed ($($p.ExitCode))" }
+          }
+
+          function Uninstall-Phrasehook {
+            # Wait for the uninstaller's child process to finish removing the files.
+            $p = Start-Process "$dir\unins000.exe" -Wait -PassThru -ArgumentList $silent
+            if ($p.ExitCode -ne 0) { throw "Uninstall failed ($($p.ExitCode))" }
+            if (Test-Path "$dir\phrasehook.exe") { throw "Uninstall left the executable" }
+            if (Test-Path $shortcut) { throw "Uninstall left the shortcut" }
+          }
+
+          function Assert-UserPath($expected, $kind) {
+            $actual = $environment.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+            if ($actual -cne $expected -or $environment.GetValueKind('Path') -ne $kind) {
+              throw "Unexpected user PATH. Expected $kind '$expected', got '$actual'"
+            }
+          }
+
+          # A preexisting entry survives both task choices and uninstall.
+          $preexistingPath = "$basePath;$dir;$dir\"
+          $environment.SetValue('Path', $preexistingPath, 'String')
+          Install-Phrasehook 'desktopicon'
+          Assert-UserPath $preexistingPath 'String'
           & "$dir\phrasehook.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'phrasehook.lnk'
           if (-not (Test-Path $shortcut)) { throw "No Start menu shortcut" }
-          if (((Get-ItemProperty HKCU:\Environment).Path -split ';') -notcontains $dir) { throw "Not on PATH" }
-          $p = Start-Process "$dir\unins000.exe" -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
-          $p.WaitForExit()
-          if ($p.ExitCode -ne 0) { throw "Uninstall failed ($($p.ExitCode))" }
-          # The uninstaller finishes from a copy of itself, then removes the folder.
-          foreach ($i in 1..30) { if (-not (Test-Path "$dir\phrasehook.exe")) { break }; Start-Sleep 1 }
-          if (Test-Path "$dir\phrasehook.exe") { throw "Uninstall left $dir\phrasehook.exe" }
-          if (Test-Path $shortcut) { throw "Uninstall left the shortcut" }
+
+          $otherLauncher = '"{0}-other\phrasehookw.exe" run --config "{0}\config.toml" --log-file "{0}\daemon.log"' -f $dir
+          $runKey.SetValue('phrasehook', $otherLauncher, 'String')
+          Install-Phrasehook 'path'
+          Assert-UserPath $preexistingPath 'String'
+          if (Select-String -Path $setupLog -SimpleMatch 'phrasehook status:' -Quiet) {
+            throw "Setup treated a Run command's argument as its executable"
+          }
+
+          $runKey.SetValue('phrasehook', ('"{0}\helper.exe" run' -f $dir), 'String')
+          Install-Phrasehook 'desktopicon'
+          Assert-UserPath $preexistingPath 'String'
+          if (Select-String -Path $setupLog -SimpleMatch 'phrasehook status:' -Quiet) {
+            throw "Setup treated a different executable in the install directory as phrasehook"
+          }
+
+          $nestedLauncher = '"{0}\nested\phrasehookw.exe" run' -f $dir
+          $runKey.SetValue('phrasehook', $nestedLauncher, 'String')
+          Uninstall-Phrasehook
+          Assert-UserPath $preexistingPath 'String'
+          if ($runKey.GetValue('phrasehook') -cne $nestedLauncher) {
+            throw "Uninstall removed a Run entry for a nested launcher"
+          }
+
+          # Deselecting PATH removes one owned entry and keeps a duplicate added afterwards.
+          $environment.SetValue('Path', $basePath, 'String')
+          Install-Phrasehook 'path'
+          Assert-UserPath "$basePath;$dir" 'String'
+          $laterEntry = 'C:\added after setup'
+          $environment.SetValue('Path', "$basePath;$dir;$laterEntry;$dir", 'String')
+          $runKey.SetValue('phrasehook', ('"{0}\PHRASEHOOKW.EXE" run' -f $dir), 'String')
+          Install-Phrasehook 'desktopicon'
+          Assert-UserPath "$basePath;$laterEntry;$dir" 'String'
+          if (-not (Select-String -Path $setupLog -SimpleMatch 'phrasehook status:' -Quiet)) {
+            throw "Setup ignored the installed launcher in the Run entry"
+          }
+
+          # A checked upgrade retains ownership, and uninstall preserves later PATH edits.
+          $environment.SetValue('Path', $basePath, 'ExpandString')
+          Install-Phrasehook 'path'
+          Install-Phrasehook 'path'
+          Assert-UserPath "$basePath;$dir" 'ExpandString'
+          $environment.SetValue('Path', "$basePath;$dir;$laterEntry", 'ExpandString')
+          $fallback = "$dir\phrasehook.exe"
+          if ($fallback -match '\s') { $fallback = '"{0}"' -f $fallback }
+          $runKey.SetValue('phrasehook', "$fallback run", 'String')
+          Uninstall-Phrasehook
+          Assert-UserPath "$basePath;$laterEntry" 'ExpandString'
+          if ($null -ne $runKey.GetValue('phrasehook')) {
+            throw "Uninstall left the Run entry for the fallback executable"
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-windows-${{ matrix.arch }}

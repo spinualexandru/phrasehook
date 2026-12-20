@@ -5,9 +5,9 @@
 ; - Adds a Start menu shortcut (and, if asked, a desktop one) that opens the settings window, and
 ;   phrasehook to the user's PATH for the command line.
 ; - Stops a running daemon for an upgrade, and starts it again afterwards.
-; - Uninstalling removes the login startup entry if it runs this copy, and the PATH entry, and
-;   ends the settings window if it is open or in the tray; it asks before deleting settings and
-;   downloaded models.
+; - Uninstalling removes the login startup entry if it runs this copy and the PATH entry if Setup
+;   added it. It ends the settings window if it is open or in the tray, and asks before deleting
+;   settings and downloaded models.
 ;
 ; packaging/windows/build.ps1 compiles it:
 ;   ISCC.exe /DAppVersion=<version> /DArch=<x64|arm64> /DTarget=<rust target> /DBinDir=<dir>
@@ -97,11 +97,26 @@ Type: files; Name: "{localappdata}\phrasehook\phrasehook.png"
 [Code]
 const
   EnvironmentKey = 'Environment';
+  PathOwnershipKey = 'Software\{#AppUserModelID}.Setup';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   AumidKey = 'Software\Classes\AppUserModelId\{#AppUserModelID}';
+  RegSz = 1;
+  PathStringTypes = $10000006; { RRF_NOEXPAND or RRF_RT_REG_SZ or RRF_RT_REG_EXPAND_SZ }
+  ErrorFileNotFound = 2;
 
 var
   RestartDaemon: Boolean;
+
+type
+#if Ver < EncodeVer(7, 0, 0)
+  RegistryPointer = LongInt;
+#else
+  RegistryPointer = NativeInt;
+#endif
+
+function RegGetValueW(Key: RegistryPointer; Subkey, Value: String; Flags: Cardinal;
+  var ValueType: Cardinal; Data, DataSize: RegistryPointer): Integer;
+  external 'RegGetValueW@advapi32.dll stdcall';
 
 { Run the installed phrasehook.exe with Params, hidden; its exit code, or -1 if it can't run. }
 function Phrasehook(const Params: String): Integer;
@@ -119,10 +134,32 @@ end;
 { Whether the login startup entry runs this copy of phrasehook. }
 function StartupEntryRunsThisCopy: Boolean;
 var
-  Line: String;
+  Line, Exe, NextChar: String;
+  P: Integer;
 begin
-  Result := RegQueryStringValue(HKCU, RunKey, 'phrasehook', Line) and
-    (Pos(Uppercase(AddBackslash(ExpandConstant('{app}'))), Uppercase(Line)) > 0);
+  Result := False;
+  if not RegQueryStringValue(HKCU, RunKey, 'phrasehook', Line) then
+    Exit;
+  Line := TrimLeft(Line);
+  if Copy(Line, 1, 1) = '"' then
+  begin
+    Delete(Line, 1, 1);
+    P := Pos('"', Line);
+    NextChar := Copy(Line, P + 1, 1);
+    if (P = 0) or ((NextChar <> '') and (NextChar <> ' ') and (NextChar <> #9)) then
+      Exit;
+  end else begin
+    P := 1;
+    while P <= Length(Line) do
+    begin
+      if (Line[P] = ' ') or (Line[P] = #9) then
+        Break;
+      Inc(P);
+    end;
+  end;
+  Exe := Copy(Line, 1, P - 1);
+  Result := SameText(Exe, ExpandConstant('{app}\phrasehookw.exe')) or
+    SameText(Exe, ExpandConstant('{app}\phrasehook.exe'));
 end;
 
 { An upgrade can't replace the executables while the daemon runs them: stop it, and the launcher
@@ -139,62 +176,91 @@ begin
   end;
 end;
 
-function SamePath(A, B: String): Boolean;
-begin
-  Result := CompareText(RemoveBackslashUnlessRoot(Trim(A)),
-    RemoveBackslashUnlessRoot(Trim(B))) = 0;
-end;
-
-{ The user's PATH with Dir added (Add) or every copy of it removed (not Add). }
-function EditedPath(const Paths, Dir: String; Add: Boolean): String;
+{ Preserve the registry value's type so literal percent signs stay literal. }
+function WriteUserPath(const Paths: String): Boolean;
 var
-  Rest, Part: String;
-  P: Integer;
-  Found: Boolean;
+  Status: Integer;
+  ValueType: Cardinal;
 begin
-  Result := '';
-  Found := False;
-  Rest := Paths;
-  while Rest <> '' do
-  begin
-    P := Pos(';', Rest);
-    if P = 0 then
-    begin
-      Part := Rest;
-      Rest := '';
-    end else begin
-      Part := Copy(Rest, 1, P - 1);
-      Rest := Copy(Rest, P + 1, Length(Rest));
-    end;
-    if Part = '' then
-      Continue;
-    if SamePath(Part, Dir) then
-    begin
-      Found := True;
-      if not Add then
-        Continue;
-    end;
-    if Result <> '' then
-      Result := Result + ';';
-    Result := Result + Part;
-  end;
-  if Add and not Found then
-  begin
-    if Result <> '' then
-      Result := Result + ';';
-    Result := Result + Dir;
-  end;
+  Status := RegGetValueW(HKCU, EnvironmentKey, 'Path', PathStringTypes, ValueType, 0, 0);
+  Result := False;
+  if (Status = 0) and (ValueType = RegSz) then
+    Result := RegWriteStringValue(HKCU, EnvironmentKey, 'Path', Paths)
+  else if (Status = 0) or (Status = ErrorFileNotFound) then
+    Result := RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Paths);
+  if not Result then
+    Log('Could not update the user PATH.');
 end;
 
 procedure SetOnPath(Add: Boolean);
 var
-  Paths, Edited: String;
+  Paths, Dir, Entry, Scan, Part: String;
+  I, Offset: Integer;
+  Quoted: Boolean;
 begin
-  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Paths) then
-    Paths := '';
-  Edited := EditedPath(Paths, ExpandConstant('{app}'), Add);
-  if Edited <> Paths then
-    RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Edited);
+  Dir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  { Older installers did not record ownership. Leave their existing entries alone. }
+  if not Add and not RegValueExists(HKCU, PathOwnershipKey, Dir) then
+    Exit;
+  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Paths) and
+    RegValueExists(HKCU, EnvironmentKey, 'Path') then
+  begin
+    Log('Could not read the user PATH.');
+    Exit;
+  end;
+  Entry := Dir;
+  if Pos(';', Dir) > 0 then
+    Entry := '"' + Dir + '"';
+
+  { A final separator lets the loop handle the last entry like the others. }
+  Scan := Paths + ';';
+  Offset := 1;
+  Quoted := False;
+  for I := 1 to Length(Scan) do
+  begin
+    if Scan[I] = '"' then
+      Quoted := not Quoted;
+    if (Scan[I] <> ';') or Quoted then
+      Continue;
+    Part := Copy(Scan, Offset, I - Offset);
+    if Add then
+    begin
+      if SameText(RemoveBackslashUnlessRoot(RemoveQuotes(Trim(Part))), Dir) then
+        Exit;
+    end else if Part = Entry then
+    begin
+      { Remove one exact occurrence, leaving the other entries and their separators intact. }
+      if Offset = 1 then
+        Delete(Paths, Offset, Length(Entry) + 1)
+      else
+        Delete(Paths, Offset - 1, Length(Entry) + 1);
+      if not WriteUserPath(Paths) then
+        Exit;
+      Break;
+    end;
+    Offset := I + 1;
+  end;
+
+  if Add then
+  begin
+    if Quoted then
+    begin
+      Log('Could not append to the user PATH because it has an unterminated quote.');
+      Exit;
+    end;
+    if Paths <> '' then
+      Paths := Paths + ';';
+    if not RegWriteDWordValue(HKCU, PathOwnershipKey, Dir, 1) then
+    begin
+      Log('Could not record ownership of the PATH entry.');
+      Exit;
+    end;
+    if WriteUserPath(Paths + Entry) then
+      Exit;
+  end;
+  if not RegDeleteValue(HKCU, PathOwnershipKey, Dir) then
+    Log('Could not clear ownership of the PATH entry.');
+  RegDeleteKeyIfEmpty(HKCU, PathOwnershipKey);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

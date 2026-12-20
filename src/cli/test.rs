@@ -8,7 +8,7 @@ use anyhow::Result;
 use console::style;
 
 use super::ui::{ensure_models_downloaded, fail, load_config_or_fail, name_label};
-use phrasehook_core::actions::execute_event_actions;
+use phrasehook_core::actions::{execute_event_actions, execute_offline_actions};
 use phrasehook_core::audio::{compute_rms, open_microphone, read_wav_mono_float32};
 use phrasehook_core::config::AppConfig;
 use phrasehook_core::engine::WakeWordEngine;
@@ -71,7 +71,7 @@ fn test_wav(engine: &mut WakeWordEngine, cfg: &AppConfig, wav: &Path, execute: b
             } else {
                 "  -> would run:"
             };
-            for item in execute_event_actions(ev, Some(&cfg.feedback), !execute) {
+            for item in execute_offline_actions(ev, Some(&cfg.feedback), !execute) {
                 println!("{prefix} {}", style(&item.summary).dim());
             }
         }
