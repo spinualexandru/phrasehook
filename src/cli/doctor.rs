@@ -16,7 +16,7 @@ use phrasehook_core::config::{
 use phrasehook_core::control::{self, Command, Response};
 use phrasehook_core::models::{is_kws_model_installed, is_vad_installed};
 use phrasehook_core::paths;
-use phrasehook_core::systemd::{service_active_state, service_path};
+use phrasehook_core::service::{service_active_state, service_location};
 use phrasehook_core::util::StopFlag;
 
 pub(super) fn run(config: Option<PathBuf>, mic_check: bool) -> Result<()> {
@@ -205,9 +205,13 @@ pub(super) fn run(config: Option<PathBuf>, mic_check: bool) -> Result<()> {
         Color::DarkGrey
     };
     row(
-        "systemd Service",
+        if cfg!(windows) {
+            "Startup Entry"
+        } else {
+            "systemd Service"
+        },
         status_cell(&svc_state, svc_color),
-        service_path().display().to_string(),
+        service_location(),
     );
 
     let (state, color, details) =

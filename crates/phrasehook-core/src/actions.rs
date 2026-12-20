@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::LazyLock;
@@ -15,7 +14,9 @@ use serde_json::{Value, json};
 use crate::config::{ActionConfig, ActionType, FeedbackConfig, var_to_string};
 use crate::engine::DetectionEvent;
 use crate::paths;
-use crate::util::{expand_user, hostname, shell_quote, username, which};
+#[cfg(unix)]
+use crate::util::which;
+use crate::util::{display_arg, expand_user, hostname, shell_quote, username};
 
 static ACTION_TMPL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\{\{\s*([a-zA-Z0-9_.-]+)(?:\s*\|\s*([a-zA-Z0-9_]+))?\s*\}\}").unwrap()
@@ -120,6 +121,17 @@ pub fn synthesize_tone_wav(name: &str, dest: &Path) -> Result<PathBuf> {
         }
     }
 
+    let wav = encode_wav_pcm16(&buf, SR);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dest, wav).with_context(|| format!("Failed to write {}", dest.display()))?;
+    Ok(dest.to_path_buf())
+}
+
+/// Encode mono samples in [-1, 1] as a 16-bit PCM WAV file.
+fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    let n = samples.len();
     let mut wav = Vec::with_capacity(44 + n * 2);
     let data_len = (n * 2) as u32;
     wav.extend_from_slice(b"RIFF");
@@ -128,22 +140,17 @@ pub fn synthesize_tone_wav(name: &str, dest: &Path) -> Result<PathBuf> {
     wav.extend_from_slice(&16u32.to_le_bytes());
     wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
     wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&SR.to_le_bytes());
-    wav.extend_from_slice(&(SR * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
     wav.extend_from_slice(&2u16.to_le_bytes()); // block align
     wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_len.to_le_bytes());
-    for sample in buf {
+    for sample in samples {
         let pcm = (sample.clamp(-0.95, 0.95) * 32767.0) as i16;
         wav.extend_from_slice(&pcm.to_le_bytes());
     }
-
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(dest, wav).with_context(|| format!("Failed to write {}", dest.display()))?;
-    Ok(dest.to_path_buf())
+    wav
 }
 
 fn resolve_sound_file(sound: &str) -> Result<PathBuf> {
@@ -166,6 +173,7 @@ fn reap_in_background(mut child: Child) {
     });
 }
 
+#[cfg(unix)]
 fn spawn_quiet(program: &str, args: &[String]) -> Result<()> {
     let child = Command::new(program)
         .args(args)
@@ -178,6 +186,48 @@ fn spawn_quiet(program: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Play a WAV file at `volume` through the system's own player, without blocking.
+#[cfg(windows)]
+fn play_sound_file(path: &Path, volume: f64) {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+
+    if !path.is_file() {
+        log::warn!("Sound file not found: {}", path.display());
+        return;
+    }
+    // PlaySound has no volume of its own, so the samples are scaled before it gets them.
+    let wav = match crate::audio::read_wav_mono_float32(path, 48_000) {
+        Ok((samples, rate)) => {
+            let gain = volume.clamp(0.0, 1.0) as f32;
+            let scaled: Vec<f32> = samples.iter().map(|s| s * gain).collect();
+            encode_wav_pcm16(&scaled, rate)
+        }
+        Err(err) => {
+            log::warn!(
+                "Can't play {} (Windows plays WAV files only): {err:#}",
+                path.display()
+            );
+            return;
+        }
+    };
+    // Synchronous play on a thread of its own: an asynchronous one would need the buffer to
+    // outlive this call.
+    std::thread::spawn(move || {
+        // SAFETY: `wav` is a complete WAV image that stays alive until PlaySoundW returns.
+        let played = unsafe {
+            PlaySoundW(
+                wav.as_ptr().cast(),
+                std::ptr::null_mut(),
+                SND_MEMORY | SND_NODEFAULT | SND_SYNC,
+            )
+        };
+        if played == 0 {
+            log::warn!("Windows could not play the sound (no output device?).");
+        }
+    });
+}
+
+#[cfg(unix)]
 fn play_sound_file(path: &Path, volume: f64) {
     if !path.is_file() {
         log::warn!("Sound file not found: {}", path.display());
@@ -283,7 +333,7 @@ fn render_actions(
                         .collect();
                     let summary = args
                         .iter()
-                        .map(|a| shell_quote(a))
+                        .map(|a| display_arg(a))
                         .collect::<Vec<_>>()
                         .join(" ");
                     let mut item = RenderedAction::new(act, summary);
@@ -337,11 +387,18 @@ pub fn describe_event_actions(
     render_actions(event, feedback, &build_template_context(event))
 }
 
+#[cfg(unix)]
 fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
     status
         .code()
         .or_else(|| status.signal().map(|sig| -sig))
         .unwrap_or(-1)
+}
+
+#[cfg(windows)]
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(-1)
 }
 
 /// Run a command to completion (optionally bounded by `timeout` seconds), capturing stderr.
@@ -381,8 +438,145 @@ fn run_foreground(mut cmd: Command, timeout: Option<f64>) -> Result<(i32, String
     let stderr = stderr_reader
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
+    #[cfg(windows)]
+    let stderr = decode_clixml(&stderr);
     Ok((exit_code(status), stderr))
 }
+
+/// What a command wrote to stderr, with Windows PowerShell's own part of it as text.
+///
+/// Run with `-EncodedCommand`, PowerShell writes its error records to a redirected stderr as
+/// CLIXML (`-OutputFormat Text` doesn't change that): a `#< CLIXML` line, and an `<Objs>`
+/// document when it exits, around whatever the programs it ran wrote themselves. This keeps the
+/// rest and puts the error stream's text where the document was.
+#[cfg(windows)]
+fn decode_clixml(stderr: &str) -> String {
+    const HEADER: &str = "#< CLIXML";
+    static OBJS_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)<Objs [^>]*>.*?</Objs>").unwrap());
+    static STRING_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?s)<S S="([^"]*)">(.*?)</S>"#).unwrap());
+    // Characters XML can't hold, and a literal `_x`, as UTF-16 units: `_x000D_`, `_x005F_`.
+    static ESCAPE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:_x[0-9A-Fa-f]{4}_)+").unwrap());
+
+    if !stderr.contains(HEADER) {
+        return stderr.to_string();
+    }
+    let text: String = stderr
+        .split_inclusive('\n')
+        .filter(|line| line.trim_end() != HEADER)
+        .collect();
+    OBJS_RE
+        .replace_all(&text, |objs: &Captures| {
+            STRING_RE
+                .captures_iter(&objs[0])
+                .filter(|s| s[1].eq_ignore_ascii_case("error"))
+                .map(|s| {
+                    let text = s[2]
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replace("&amp;", "&");
+                    ESCAPE_RE
+                        .replace_all(&text, |escapes: &Captures| {
+                            let units: Vec<u16> = escapes[0]
+                                .split('_')
+                                .filter_map(|unit| {
+                                    u16::from_str_radix(unit.strip_prefix('x')?, 16).ok()
+                                })
+                                .collect();
+                            String::from_utf16_lossy(&units)
+                        })
+                        .into_owned()
+                })
+                .collect::<String>()
+        })
+        .into_owned()
+}
+
+/// The shell a `command` action runs in: `/bin/sh -c` on Unix.
+#[cfg(unix)]
+fn shell_command(command: &str) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(command);
+    cmd
+}
+
+/// The shell a `command` action runs in: Windows PowerShell. The command goes in as UTF-16LE
+/// base64 (`-EncodedCommand`), so no quoting rule of the Windows command line can touch it.
+#[cfg(windows)]
+fn shell_command(command: &str) -> Command {
+    let utf16: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+    ])
+    .arg(base64(&utf16));
+    cmd
+}
+
+/// Standard base64, with padding.
+#[cfg(windows)]
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Keep a child from outliving signals meant for the daemon: its own session on Unix, its own
+/// process group on Windows.
+#[cfg(unix)]
+fn detach(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid is async-signal-safe and is the only call made between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+#[cfg(windows)]
+fn detach(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+}
+
+/// Run console programs without a console window: the daemon has none to share, and Windows
+/// would open one for each.
+#[cfg(windows)]
+fn hide_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(unix)]
+fn hide_console(_: &mut Command) {}
 
 fn run_command_action(
     item: &RenderedAction,
@@ -393,9 +587,7 @@ fn run_command_action(
 
     let (mut cmd, display) = if let Some(command) = &item.rendered_command {
         log::info!("Executing command: {command}");
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg(command);
-        (cmd, command.clone())
+        (shell_command(command), command.clone())
     } else if let Some(args) = item.rendered_args.as_ref().filter(|a| !a.is_empty()) {
         let display = format!("{args:?}");
         log::info!("Executing args: {display}");
@@ -415,17 +607,11 @@ fn run_command_action(
     }
 
     if act.background {
-        // Detach into its own session so the command outlives signals sent to the daemon.
-        // SAFETY: setsid is async-signal-safe and is the only call made between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
+        detach(&mut cmd);
         let child = cmd.spawn().context("failed to start command")?;
         reap_in_background(child);
     } else {
+        hide_console(&mut cmd);
         let (code, stderr) = run_foreground(cmd, act.timeout)?;
         if code != 0 {
             log::warn!(
@@ -438,27 +624,90 @@ fn run_command_action(
 }
 
 fn run_notify_action(item: &RenderedAction, ctx: &TemplateContext) -> Result<()> {
-    if which("notify-send").is_none() {
-        log::warn!("notify-send is not installed; skipping desktop notification.");
-        return Ok(());
-    }
+    use notify_rust::{Notification, Urgency};
+
     let act = &item.action;
-    let mut args = vec![
-        "--app-name=phrasehook".to_string(),
-        format!("--urgency={}", act.urgency.as_str()),
-    ];
-    if let Some(icon) = act.icon.as_ref().filter(|i| !i.is_empty()) {
-        args.push("--icon".to_string());
-        args.push(render_template(icon, ctx));
+    let title = item
+        .rendered_title
+        .clone()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "phrasehook".to_string());
+    let mut notification = Notification::new();
+    notification
+        .appname("phrasehook")
+        .summary(&title)
+        .body(item.rendered_body.as_deref().unwrap_or_default());
+    #[cfg(not(target_os = "macos"))]
+    notification.urgency(match act.urgency {
+        crate::config::Urgency::Low => Urgency::Low,
+        crate::config::Urgency::Normal => Urgency::Normal,
+        crate::config::Urgency::Critical => Urgency::Critical,
+    });
+    let icon = act
+        .icon
+        .as_ref()
+        .filter(|i| !i.is_empty())
+        .map(|icon| render_template(icon, ctx));
+    #[cfg(unix)]
+    if let Some(icon) = &icon {
+        notification.icon(icon);
     }
-    args.push(
-        item.rendered_title
-            .clone()
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "phrasehook".to_string()),
-    );
-    args.push(item.rendered_body.clone().unwrap_or_default());
-    spawn_quiet("notify-send", &args)
+    #[cfg(windows)]
+    {
+        // Toasts show images from files only, not icon names.
+        if let Some(icon) = icon.as_deref().filter(|i| Path::new(i).is_file()) {
+            notification.image_path(icon);
+        }
+        if let Some(app_id) = toast::app_id() {
+            notification.app_id(app_id);
+        }
+    }
+    notification
+        .show()
+        .map(drop)
+        .map_err(|err| anyhow!("failed to show notification: {err}"))
+}
+
+/// Toasts name and draw the app that sends them from its AppUserModelID. An app with no Start
+/// menu shortcut can register one under `HKCU\Software\Classes\AppUserModelId`; without it, its
+/// toasts would come from Windows PowerShell.
+#[cfg(windows)]
+mod toast {
+    use std::sync::OnceLock;
+
+    use anyhow::Result;
+
+    use crate::paths;
+    use crate::util::APP_USER_MODEL_ID as APP_ID;
+
+    /// The app's AppUserModelID, registered on first use; `None` if registering failed.
+    pub fn app_id() -> Option<&'static str> {
+        static REGISTERED: OnceLock<bool> = OnceLock::new();
+        let ok = *REGISTERED.get_or_init(|| match register() {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("Could not register phrasehook for notifications: {err:#}");
+                false
+            }
+        });
+        ok.then_some(APP_ID)
+    }
+
+    fn register() -> Result<()> {
+        let icon = paths::data_dir().join("phrasehook.png");
+        if !icon.is_file() {
+            std::fs::create_dir_all(paths::data_dir())?;
+            std::fs::write(
+                &icon,
+                include_bytes!("../../../assets/brand/icons/dark/phrasehook-256.png"),
+            )?;
+        }
+        let key = windows_registry::CURRENT_USER
+            .create(format!(r"Software\Classes\AppUserModelId\{APP_ID}"))?;
+        key.set_string("DisplayName", "phrasehook")?;
+        key.set_string("IconUri", icon.to_string_lossy().as_ref())?;
+        Ok(())
+    }
 }
 
 fn run_webhook_action(item: &RenderedAction, ctx: &TemplateContext) -> Result<()> {
@@ -560,5 +809,37 @@ mod tests {
     fn iso_timestamp_is_rfc3339_utc() {
         assert_eq!(iso_timestamp(0.0), "1970-01-01T00:00:00.000Z");
         assert_eq!(iso_timestamp(1_700_000_000.25), "2023-11-14T22:13:20.250Z");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clixml_errors_read_as_text() {
+        let raw = concat!(
+            "native\r\n#< CLIXML\r\nraw\r\n",
+            r#"<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">"#,
+            r#"<Obj S="progress" RefId="0"><MS><PR N="Record"><AV>Preparing modules.</AV></PR></MS></Obj>"#,
+            r#"<S S="warning">warn</S>"#,
+            r#"<S S="Error">x : it's &lt;bad&gt; &amp; _x005F_x41_ done_x000D__x000A_</S>"#,
+            r#"<S S="Error">    + CategoryInfo : NotSpecified_x000D__x000A_</S></Objs>"#,
+        );
+        assert_eq!(
+            decode_clixml(raw),
+            "native\r\nraw\r\nx : it's <bad> & _x41_ done\r\n    + CategoryInfo : NotSpecified\r\n"
+        );
+        assert_eq!(decode_clixml("plain <Objs > text"), "plain <Objs > text");
+    }
+
+    /// The real thing: what Windows PowerShell writes for a failing command is logged as text.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_errors_are_captured_as_text() {
+        let (code, stderr) =
+            run_foreground(shell_command("Write-Error boom; exit 3"), None).unwrap();
+        assert_eq!(code, 3);
+        assert!(stderr.contains("boom"), "{stderr}");
+        assert!(
+            !stderr.contains("CLIXML") && !stderr.contains("<Objs"),
+            "{stderr}"
+        );
     }
 }

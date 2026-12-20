@@ -6,8 +6,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use console::style;
-use signal_hook::consts::{SIGINT, SIGTERM};
-use signal_hook::iterator::Signals;
 
 use super::ui::{ensure_models_downloaded, fail, load_config_or_fail, name_label};
 use phrasehook_core::actions::execute_event_actions;
@@ -15,6 +13,7 @@ use phrasehook_core::audio::{compute_rms, open_microphone, read_wav_mono_float32
 use phrasehook_core::config::AppConfig;
 use phrasehook_core::engine::WakeWordEngine;
 use phrasehook_core::models::is_kws_model_installed;
+use phrasehook_core::signals::{self, Signal};
 use phrasehook_core::util::{StopFlag, expand_user};
 
 fn clear_meter_line() {
@@ -95,14 +94,12 @@ fn test_live(engine: &mut WakeWordEngine, cfg: &AppConfig, execute: bool) -> Res
         .map_err(|err| fail("Audio error:", format!("{err:#}")))?;
 
     // Ctrl+C / SIGTERM end the capture stream so we can exit cleanly.
-    let mut signals = Signals::new([SIGINT, SIGTERM])?;
-    let signal_handle = signals.handle();
     let signal_stop = stop.clone();
-    let signal_thread = std::thread::spawn(move || {
-        if signals.forever().next().is_some() {
+    let signal_watch = signals::watch(false, move |signal| {
+        if signal == Signal::Stop {
             signal_stop.set();
         }
-    });
+    })?;
 
     println!(
         "Listening via {} (device={}). Speak a configured wake phrase... Press {} to stop.\n",
@@ -167,8 +164,7 @@ fn test_live(engine: &mut WakeWordEngine, cfg: &AppConfig, execute: bool) -> Res
         }
     }
 
-    signal_handle.close();
-    let _ = signal_thread.join();
+    drop(signal_watch);
     clear_meter_line();
     println!("\n{}", style("Stopped.").dim());
     Ok(())

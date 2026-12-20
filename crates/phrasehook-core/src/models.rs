@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -110,10 +111,11 @@ fn download_file(url: &str, dest: &Path, mut progress: Progress) -> Result<()> {
     let parent = dest.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     // Deleted on drop unless persisted to `dest`; the mode `File::create` gives, after umask.
-    let mut out = tempfile::Builder::new()
-        .prefix(".dl-")
-        .permissions(fs::Permissions::from_mode(0o666))
-        .tempfile_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".dl-");
+    #[cfg(unix)]
+    builder.permissions(fs::Permissions::from_mode(0o666));
+    let mut out = builder.tempfile_in(parent)?;
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(60))

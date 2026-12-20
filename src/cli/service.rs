@@ -1,4 +1,5 @@
-//! `phrasehook service`: manage the systemd --user unit.
+//! `phrasehook service`: manage the background service (a systemd --user unit on Linux, a login
+//! startup entry on Windows).
 
 use std::path::PathBuf;
 
@@ -8,9 +9,9 @@ use console::style;
 use super::args::ServiceCommand;
 use super::ui::{ensure_models_downloaded, exit, fail, load_config_or_fail};
 use phrasehook_core::config::find_config_path;
-use phrasehook_core::systemd::{
-    daemon_executable, install_service, service_action, service_active_state, show_service_logs,
-    uninstall_service,
+use phrasehook_core::service::{
+    KIND, SERVICE_NAME, daemon_executable, install_service, service_action, service_active_state,
+    show_service_logs, uninstall_service,
 };
 use phrasehook_core::util::expand_user;
 
@@ -27,19 +28,19 @@ fn install(config: Option<PathBuf>, enable: bool, start: bool) -> Result<()> {
         return Err(exit(1));
     }
 
-    // Pre-download models before handing off to systemd so startup is instant
+    // Pre-download models before handing off to the service so startup is instant
     let (cfg, _) = load_config_or_fail(Some(&cfg_path))?;
     ensure_models_downloaded(&cfg, false)?;
 
     let exe = daemon_executable()?;
     let config = config.as_deref().map(expand_user);
-    let unit_path = install_service(&exe, config.as_deref(), enable, start)
+    let location = install_service(&exe, config.as_deref(), enable, start)
         .map_err(|err| fail("Failed to install service:", format!("{err:#}")))?;
 
     println!(
         "{} {}",
-        style("Installed systemd user service:").green(),
-        unit_path.display()
+        style(format!("Installed {KIND}:")).green(),
+        location
     );
     println!("Service state: {}", style(service_active_state()).bold());
     Ok(())
@@ -57,11 +58,11 @@ pub(super) fn run(command: ServiceCommand) -> Result<()> {
         } => install(config, !no_enable, !no_start),
         ServiceCommand::Uninstall => {
             if uninstall_service()? {
-                println!("{}", style("Removed phrasehook.service.").green());
+                println!("{}", style(format!("Removed {SERVICE_NAME}.")).green());
             } else {
                 println!(
                     "{}",
-                    style("phrasehook.service was not installed.").yellow()
+                    style(format!("{SERVICE_NAME} was not installed.")).yellow()
                 );
             }
             Ok(())

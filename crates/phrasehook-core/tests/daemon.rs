@@ -1,13 +1,14 @@
-//! Tests for daemon control socket, pause/resume, hot-reload, and systemd unit rendering.
+//! Tests for daemon control socket, pause/resume, hot-reload, and service rendering.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use interprocess::local_socket::prelude::*;
+use interprocess::local_socket::{GenericFilePath, Stream};
 use phrasehook_core::control::{self, Command, Response};
-use phrasehook_core::daemon::{DaemonOptions, WakeWordDaemon};
-use phrasehook_core::systemd::render_service_unit;
+use phrasehook_core::daemon::{AlreadyRunning, DaemonOptions, WakeWordDaemon};
 use serde_json::{Value, json};
 
 const ONE_PHRASE: &str = r#"
@@ -44,11 +45,22 @@ fn send(command: Command, socket: &Path) -> Response {
 
 /// Send one raw request line and read the raw answer, bypassing the typed client.
 fn send_raw(request: &str, socket: &Path) -> Value {
-    let mut conn = UnixStream::connect(socket).unwrap();
+    let name = socket.to_fs_name::<GenericFilePath>().unwrap();
+    let mut conn = Stream::connect(name).unwrap();
     conn.write_all(format!("{request}\n").as_bytes()).unwrap();
     let mut line = String::new();
     BufReader::new(conn).read_line(&mut line).unwrap();
     serde_json::from_str(&line).unwrap()
+}
+
+/// A control socket of this test's own: a file in `dir`, or on Windows a named pipe.
+fn socket_path(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let unique = dir.file_name().unwrap().to_string_lossy();
+        PathBuf::from(format!(r"\\.\pipe\phrasehook-test-{unique}"))
+    } else {
+        dir.join("control.sock")
+    }
 }
 
 #[test]
@@ -56,7 +68,7 @@ fn daemon_control_socket_and_hot_reload() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.toml");
     std::fs::write(&cfg_path, ONE_PHRASE).unwrap();
-    let sock_path = dir.path().join("control.sock");
+    let sock_path = socket_path(dir.path());
 
     let daemon = WakeWordDaemon::new(DaemonOptions {
         config_path: Some(cfg_path.clone()),
@@ -70,9 +82,16 @@ fn daemon_control_socket_and_hot_reload() {
     let server = daemon.clone();
     let ctrl_thread = std::thread::spawn(move || server.run_control_server());
 
-    // Wait briefly for socket bind
+    // Wait briefly for the socket to answer
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !sock_path.exists() && Instant::now() < deadline {
+    while control::send(
+        Command::Status,
+        Some(&sock_path),
+        Duration::from_millis(200),
+    )
+    .is_err()
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(50));
     }
 
@@ -110,6 +129,17 @@ fn daemon_control_socket_and_hot_reload() {
     assert_eq!(st.detections_total, 0);
     assert_eq!(st.last_detection, None);
 
+    // A second daemon on the same socket refuses to start, rather than listen and act alongside.
+    let second = WakeWordDaemon::new(DaemonOptions {
+        config_path: Some(cfg_path.clone()),
+        socket_path: Some(sock_path.clone()),
+        hot_reload: false,
+        dry_run: true,
+        ..Default::default()
+    });
+    let err = second.err().expect("a second daemon must not start");
+    assert!(err.is::<AlreadyRunning>(), "{err:#}");
+
     // Pause & toggle
     assert_eq!(send(Command::Pause, &sock_path).paused, Some(true));
     assert_eq!(send(Command::Status, &sock_path).paused, Some(true));
@@ -146,6 +176,7 @@ fn daemon_control_socket_and_hot_reload() {
 
     ctrl_thread.join().unwrap().unwrap();
     daemon.shutdown();
+    #[cfg(unix)]
     assert!(
         !sock_path.exists(),
         "control socket should be removed on stop"
@@ -153,8 +184,71 @@ fn daemon_control_socket_and_hot_reload() {
     assert!(control::send(Command::Status, Some(&sock_path), Duration::from_secs(1)).is_err());
 }
 
+/// Stop must be answered, and must end the control server, also while other clients keep
+/// connecting: on Windows the wake-up that ends `accept` once raced with them.
 #[test]
+fn stop_is_answered_and_ends_the_server_under_load() {
+    for round in 0..4 {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, ONE_PHRASE).unwrap();
+        let sock_path = socket_path(dir.path());
+        let daemon = WakeWordDaemon::new(DaemonOptions {
+            config_path: Some(cfg_path),
+            socket_path: Some(sock_path.clone()),
+            hot_reload: false,
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let server = daemon.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(server.run_control_server()));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while control::send(
+            Command::Status,
+            Some(&sock_path),
+            Duration::from_millis(200),
+        )
+        .is_err()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Clients that poll until the daemon is gone.
+        let pollers: Vec<_> = (0..4)
+            .map(|_| {
+                let sock_path = sock_path.clone();
+                std::thread::spawn(move || {
+                    while control::send(Command::Status, Some(&sock_path), Duration::from_secs(1))
+                        .is_ok()
+                    {}
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(20 * round));
+
+        let answer = send(Command::Stop, &sock_path);
+        assert!(answer.ok);
+        assert_eq!(answer.message.as_deref(), Some("Stopping daemon."));
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the control server must end once the daemon is stopped")
+            .unwrap();
+        for poller in pollers {
+            poller.join().unwrap();
+        }
+        daemon.shutdown();
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn systemd_unit_rendering() {
+    use phrasehook_core::systemd::render_service_unit;
+
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("config.toml");
     std::fs::write(&cfg, ONE_PHRASE).unwrap();
@@ -163,6 +257,7 @@ fn systemd_unit_rendering() {
     assert!(unit.contains("After=pipewire.service pipewire-pulse.service"));
     assert!(unit.contains("ExecReload=/bin/kill -HUP $MAINPID"));
     assert!(unit.contains("Restart=on-failure"));
+    assert!(unit.contains("RestartPreventExitStatus=3"));
     assert!(unit.contains(cfg.canonicalize().unwrap().to_str().unwrap()));
     assert!(unit.contains("ExecStart=/opt/phrasehook/bin/phrasehook run --config "));
     assert!(unit.ends_with("WantedBy=default.target\n"));

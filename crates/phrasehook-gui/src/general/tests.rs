@@ -46,13 +46,19 @@ fn settle(rt: &mut Runtime<State>) {
 fn the_switch_stops_and_starts_the_service() {
     let mut rt = runtime(Service::known(Arc::new(Fake::new(true))));
     assert!(rt.state.service.is_enabled());
-    assert_eq!(rt.state.service.status(), "Running · phrasehook.service");
+    assert_eq!(
+        rt.state.service.status(),
+        format!("Running · {SERVICE_NAME}")
+    );
 
     press(&mut rt, "service-switch");
     assert_eq!(rt.state.service.status(), "Stopping…");
     settle(&mut rt);
     assert!(!rt.state.service.is_enabled());
-    assert_eq!(rt.state.service.status(), "Stopped · phrasehook.service");
+    assert_eq!(
+        rt.state.service.status(),
+        format!("Stopped · {SERVICE_NAME}")
+    );
 
     press(&mut rt, "service-switch");
     settle(&mut rt);

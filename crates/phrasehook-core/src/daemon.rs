@@ -1,25 +1,23 @@
-//! Long-running daemon loop with hot config reload, signals, and Unix control socket.
+//! Long-running daemon loop with hot config reload, signals, and the control socket.
 
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
-use signal_hook::iterator::Signals;
+use interprocess::local_socket::prelude::*;
+use interprocess::local_socket::{Listener, ListenerOptions, Stream};
 
 use crate::actions::execute_event_actions;
 use crate::audio::open_microphone;
 use crate::config::{AppConfig, load_config};
 use crate::control::{self, Command, Detection, Request, Response, Status};
 use crate::engine::{DetectionEvent, WakeWordEngine, unix_now};
-use crate::util::{StopFlag, poll_readable};
+use crate::signals::{self, Signal};
+use crate::util::StopFlag;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -98,8 +96,89 @@ struct Inner {
     stop_event: StopFlag,
     audio_stop_event: StopFlag,
     reload_requested: AtomicBool,
+    /// Whether the control server is in its accept loop, which a stop has to wake.
+    control_serving: AtomicBool,
+    /// The connection that wakes the control server to stop; see `wake_control_server`.
+    wake_conn: Mutex<Option<WakeConn>>,
     started_at: f64,
     executor: ActionExecutor,
+}
+
+/// Exit code of `phrasehook run` when another daemon already runs. Nothing should restart a
+/// daemon that exits with it: systemd's unit and the Windows launcher both leave it be.
+pub const EXIT_ALREADY_RUNNING: i32 = 3;
+
+/// Another daemon already answers on the control socket.
+#[derive(Debug)]
+pub struct AlreadyRunning(pub PathBuf);
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Another phrasehook daemon is already running (it answers on {}).",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+/// Fail with [`AlreadyRunning`] if a daemon answers on `socket_path`.
+fn ensure_not_running(socket_path: &Path) -> Result<()> {
+    let answer = control::send(Command::Status, Some(socket_path), Duration::from_secs(2));
+    if answer.is_ok_and(|res| res.ok) {
+        return Err(AlreadyRunning(socket_path.to_path_buf()).into());
+    }
+    Ok(())
+}
+
+/// A connection held only to wake the control server.
+#[cfg(unix)]
+type WakeConn = Stream;
+#[cfg(windows)]
+type WakeConn = interprocess::os::windows::named_pipe::DuplexPipeStream<
+    interprocess::os::windows::named_pipe::pipe_mode::Bytes,
+>;
+
+/// Connect to the control socket at `path` without waiting; `None` if it can't take a client
+/// right now.
+#[cfg(unix)]
+fn connect_now(path: &Path) -> std::io::Result<Option<WakeConn>> {
+    Stream::connect(control::socket_name(path)?).map(Some)
+}
+
+/// Connect to the control pipe at `path` without waiting; `None` if every instance of it is
+/// taken right now.
+///
+/// Not `Stream::connect`, which waits for a free instance however long that takes: forever, once
+/// the listener is gone and only the instances of clients that linger keep the pipe's name alive.
+#[cfg(windows)]
+fn connect_now(path: &Path) -> std::io::Result<Option<WakeConn>> {
+    use interprocess::ConnectWaitMode;
+
+    match WakeConn::connect_by_path_with_wait_mode(
+        path.as_os_str(),
+        ConnectWaitMode::Timeout(Duration::ZERO),
+    ) {
+        Ok(conn) => Ok(Some(conn)),
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Wait until the client has read what was written to `conn`. A Unix socket keeps it for the
+/// client whatever happens to this end.
+#[cfg(unix)]
+fn wait_until_read(_: &Stream) {}
+
+/// Wait until the client has read what was written to `conn`, or has gone. A named pipe drops
+/// what is unread when its server end closes; `Stream::flush` does nothing, and leaves the
+/// waiting to a thread of interprocess's that ends with the process.
+#[cfg(windows)]
+fn wait_until_read(conn: &Stream) {
+    let Stream::NamedPipe(pipe) = conn;
+    let _ = pipe.inner().flush();
 }
 
 /// Construction options for [`WakeWordDaemon`].
@@ -137,13 +216,16 @@ fn stat_config(path: &Path) -> ConfigStat {
 
 impl WakeWordDaemon {
     pub fn new(options: DaemonOptions) -> Result<Self> {
+        // Before loading the models, which takes a while.
+        let socket_path = options.socket_path.unwrap_or_else(control::socket_path);
+        ensure_not_running(&socket_path)?;
         let (config, config_path) = load_config(options.config_path.as_deref())?;
         let engine = WakeWordEngine::new(&config, options.models_dir.as_deref(), true)?;
         let last_config_stat = stat_config(&config_path);
 
         Ok(Self {
             inner: Arc::new(Inner {
-                socket_path: options.socket_path.unwrap_or_else(control::socket_path),
+                socket_path,
                 models_dir: options.models_dir,
                 hot_reload: options.hot_reload,
                 dry_run: options.dry_run,
@@ -160,6 +242,8 @@ impl WakeWordDaemon {
                 stop_event: StopFlag::new(),
                 audio_stop_event: StopFlag::new(),
                 reload_requested: AtomicBool::new(false),
+                control_serving: AtomicBool::new(false),
+                wake_conn: Mutex::new(None),
                 started_at: unix_now(),
                 executor: ActionExecutor::new(4),
             }),
@@ -237,6 +321,7 @@ impl WakeWordDaemon {
     pub fn stop(&self) {
         self.inner.stop_event.set();
         self.inner.audio_stop_event.set();
+        self.wake_control_server();
     }
 
     /// Wait for queued detection actions to finish and release the worker pool.
@@ -318,10 +403,12 @@ impl WakeWordDaemon {
         });
     }
 
-    fn handle_control_request(&self, raw: &str) -> Response {
+    /// Do what the request `raw` asks, short of stopping. Returns the answer, and whether the
+    /// daemon is to stop once the client has it.
+    fn handle_control_request(&self, raw: &str) -> (Response, bool) {
         let command = match serde_json::from_str::<Request>(raw) {
             Ok(request) => request.command,
-            Err(err) => return Response::failure(format!("Bad request: {err}")),
+            Err(err) => return (Response::failure(format!("Bad request: {err}")), false),
         };
 
         let paused = |paused| Response {
@@ -333,7 +420,7 @@ impl WakeWordDaemon {
             message: Some(message),
             ..Response::default()
         };
-        match command {
+        let response = match command {
             Command::Status => {
                 // One lock, so `paused` and the status describe the same moment.
                 let st = self.state();
@@ -355,66 +442,141 @@ impl WakeWordDaemon {
                 let (ok, msg) = self.reload_config();
                 message(ok, msg)
             }
-            Command::Stop => {
-                self.stop();
-                message(true, "Stopping daemon.".to_string())
-            }
-        }
+            Command::Stop => message(true, "Stopping daemon.".to_string()),
+        };
+        (response, command == Command::Stop)
     }
 
-    fn serve_connection(&self, mut conn: UnixStream) {
-        let _ = conn.set_nonblocking(false);
-        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
+    /// Answer one request. Each connection gets its own thread: named pipes have no read
+    /// timeout, so a client that never writes must not hold up the others.
+    fn serve_connection(&self, mut conn: Stream) {
+        // Unix sockets take timeouts; named pipes refuse them, and their thread waits instead.
+        let _ = conn.set_recv_timeout(Some(Duration::from_secs(2)));
+        let _ = conn.set_send_timeout(Some(Duration::from_secs(2)));
 
         let mut buf = [0u8; 4096];
-        let response = match conn.read(&mut buf) {
+        let (response, stop) = match conn.read(&mut buf) {
             Ok(n) => {
                 let raw = String::from_utf8_lossy(&buf[..n]);
                 self.handle_control_request(raw.trim())
             }
-            Err(err) => Response::failure(err.to_string()),
+            Err(err) => (Response::failure(err.to_string()), false),
         };
         let mut line = serde_json::to_vec(&response).unwrap_or_default();
         line.push(b'\n');
         let _ = conn.write_all(&line);
+        let _ = conn.flush();
+        if stop {
+            // Only now: stopping ends the process, which nothing makes wait for this thread, and
+            // an answer the client hasn't read goes with it.
+            wait_until_read(&conn);
+            self.stop();
+        }
     }
 
-    /// Serve the Unix control socket until the daemon is stopped.
-    pub fn run_control_server(&self) -> Result<()> {
+    /// Bind the control socket: a Unix socket file only the user can open, replacing a stale
+    /// one, or a named pipe that fails to bind while another daemon holds it.
+    fn bind_control_socket(&self) -> Result<Listener> {
         let socket_path = &self.inner.socket_path;
-        if let Some(parent) = socket_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if socket_path.exists() {
-            let _ = std::fs::remove_file(socket_path);
-        }
-
-        let listener = UnixListener::bind(socket_path)
-            .with_context(|| format!("Failed to bind control socket {}", socket_path.display()))?;
-        let result = (|| -> Result<()> {
-            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
-            listener.set_nonblocking(true)?;
-
-            while !self.inner.stop_event.is_set() {
-                if !poll_readable(listener.as_raw_fd(), 500) {
-                    continue;
-                }
-                match listener.accept() {
-                    Ok((conn, _)) => self.serve_connection(conn),
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(err) => return Err(anyhow!("Control socket accept failed: {err}")),
-                }
+        let options = ListenerOptions::new().name(control::socket_name(socket_path)?);
+        #[cfg(unix)]
+        let options = {
+            use interprocess::os::unix::local_socket::ListenerOptionsExt;
+            if let Some(parent) = socket_path.parent() {
+                std::fs::create_dir_all(parent)?;
             }
-            Ok(())
-        })();
+            if socket_path.exists() {
+                // A socket file is stale only if nothing answers on it.
+                ensure_not_running(socket_path)?;
+                let _ = std::fs::remove_file(socket_path);
+            }
+            options.mode(0o600)
+        };
+        // A pipe only the user can open, and owns: see `control::pipe`.
+        #[cfg(windows)]
+        let options = {
+            use interprocess::os::windows::local_socket::ListenerOptionsExt;
+            let security = control::pipe::security_descriptor()
+                .context("Failed to describe who may use the control pipe")?;
+            options.security_descriptor(security)
+        };
+        options.create_sync().or_else(|err| {
+            // Lost a race with another daemon starting at the same time?
+            ensure_not_running(socket_path)?;
+            Err(err).with_context(|| {
+                format!(
+                    "Failed to bind control socket {} (is another phrasehook daemon running?)",
+                    socket_path.display()
+                )
+            })
+        })
+    }
 
+    /// Wake the control server's blocking accept so it sees the daemon has stopped.
+    ///
+    /// The connection is kept until the server is done: a named pipe client that has gone
+    /// before `accept` looks is passed over, and `accept` would wait on for the next one.
+    fn wake_control_server(&self) {
+        let inner = &self.inner;
+        let mut wake = inner.wake_conn.lock().unwrap_or_else(|e| e.into_inner());
+        // The server ends long before this: it only bounds the wait should its thread die.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // A server that isn't in its loop sees the stop when it gets there, or is done.
+        while wake.is_none() && inner.control_serving.load(Ordering::SeqCst) {
+            match connect_now(&inner.socket_path) {
+                Ok(Some(conn)) => *wake = Some(conn),
+                // Another client has the pipe. Accepting it ends the server just as well,
+                // unless it goes first: try again until the server says it's done.
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Serve the control socket until the daemon is stopped.
+    pub fn run_control_server(&self) -> Result<()> {
+        let listener = self.bind_control_socket()?;
+        self.serve_control(listener)
+    }
+
+    /// Answer control connections on `listener` until the daemon is stopped.
+    fn serve_control(&self, listener: Listener) -> Result<()> {
+        // Before the first look at the stop flag: a stop from here on wakes `accept`.
+        self.inner.control_serving.store(true, Ordering::SeqCst);
+        let result = loop {
+            if self.inner.stop_event.is_set() {
+                break Ok(());
+            }
+            match listener.accept() {
+                // `stop` connects once more to get here.
+                Ok(_) if self.inner.stop_event.is_set() => break Ok(()),
+                Ok(conn) => {
+                    let daemon = self.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("hc-control-conn".to_string())
+                        .spawn(move || daemon.serve_connection(conn));
+                    if let Err(err) = spawned {
+                        log::warn!("Control connection dropped: {err}");
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => break Err(anyhow!("Control socket accept failed: {err}")),
+            }
+        };
+
+        // First, so a stop that is still trying to wake this server gives up.
+        self.inner.control_serving.store(false, Ordering::SeqCst);
         drop(listener);
-        let _ = std::fs::remove_file(socket_path);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.inner.socket_path);
+        // Nothing is left for it to wake.
+        self.inner
+            .wake_conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         result
     }
 
@@ -444,32 +606,23 @@ impl WakeWordDaemon {
         }
     }
 
-    fn spawn_signal_thread(&self) -> Result<(signal_hook::iterator::Handle, JoinHandle<()>)> {
-        let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP, SIGUSR1])
-            .context("Failed to install signal handlers")?;
-        let handle = signals.handle();
+    /// Stop on SIGINT / SIGTERM (Ctrl+C, Ctrl+Break, closing the console on Windows), reload on
+    /// SIGHUP and toggle pause on SIGUSR1.
+    fn watch_signals(&self) -> Result<signals::Watch> {
         let daemon = self.clone();
-        let thread = std::thread::Builder::new()
-            .name("hc-signals".to_string())
-            .spawn(move || {
-                for signal in signals.forever() {
-                    match signal {
-                        SIGINT | SIGTERM => {
-                            log::info!("Received signal {signal}; shutting down cleanly...");
-                            daemon.stop();
-                        }
-                        SIGHUP => {
-                            log::info!("Received SIGHUP; scheduling config reload.");
-                            daemon.request_reload();
-                        }
-                        SIGUSR1 => {
-                            daemon.toggle_pause();
-                        }
-                        _ => {}
-                    }
-                }
-            })?;
-        Ok((handle, thread))
+        signals::watch(true, move |signal| match signal {
+            Signal::Stop => {
+                log::info!("Received a stop signal; shutting down cleanly...");
+                daemon.stop();
+            }
+            Signal::Reload => {
+                log::info!("Received SIGHUP; scheduling config reload.");
+                daemon.request_reload();
+            }
+            Signal::TogglePause => {
+                daemon.toggle_pause();
+            }
+        })
     }
 
     fn audio_loop(&self) -> Result<()> {
@@ -505,13 +658,16 @@ impl WakeWordDaemon {
 
     /// Start control server, config watcher, and streaming wake word loop.
     pub fn run(&self) -> Result<()> {
-        let (signal_handle, signal_thread) = self.spawn_signal_thread()?;
+        // Bound here rather than on its thread, so a daemon that can't own the socket doesn't
+        // start: it would listen and act alongside the one that does.
+        let listener = self.bind_control_socket()?;
+        let signal_watch = self.watch_signals()?;
 
         let ctrl_daemon = self.clone();
         let ctrl_thread = std::thread::Builder::new()
             .name("hc-control".to_string())
             .spawn(move || {
-                if let Err(err) = ctrl_daemon.run_control_server() {
+                if let Err(err) = ctrl_daemon.serve_control(listener) {
                     log::error!("Control server stopped: {err:#}");
                 }
             })?;
@@ -538,10 +694,10 @@ impl WakeWordDaemon {
         self.stop();
         let _ = ctrl_thread.join();
         let _ = watch_thread.join();
-        signal_handle.close();
-        let _ = signal_thread.join();
         self.inner.executor.shutdown();
         log::info!("phrasehook stopped.");
+        // Last: on Windows a closing console waits for this before it ends the process.
+        drop(signal_watch);
         result
     }
 }

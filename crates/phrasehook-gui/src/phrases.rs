@@ -129,7 +129,13 @@ impl Kind {
                 width: None,
             }
         }
-        const COMMAND: &[Slot] = &[slot("command", "Command", "notify-send 'Hello'")];
+        // A PowerShell command on Windows, a POSIX shell one elsewhere.
+        const EXAMPLE: &str = if cfg!(windows) {
+            "Start-Process notepad"
+        } else {
+            "notify-send 'Hello'"
+        };
+        const COMMAND: &[Slot] = &[slot("command", "Command", EXAMPLE)];
         const NOTIFY: &[Slot] = &[
             Slot {
                 width: Some(120.0),
@@ -877,7 +883,7 @@ fn shown(path: &Path) -> String {
         .as_deref()
         .and_then(|home| path.strip_prefix(home).ok())
     {
-        Some(rest) => format!("~/{}", rest.display()),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
         None => path.display().to_string(),
     }
 }

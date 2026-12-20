@@ -19,9 +19,17 @@ pub use schema::{
 };
 
 /// Starter config written by `phrasehook init`.
+#[cfg(unix)]
 pub const DEFAULT_TOML_CONFIG: &str = include_str!("default.toml");
+/// Starter config written by `phrasehook init`, with a PowerShell example command.
+#[cfg(windows)]
+pub const DEFAULT_TOML_CONFIG: &str = include_str!("default.windows.toml");
 /// JSON flavour of the starter config.
+#[cfg(unix)]
 pub const DEFAULT_JSON_CONFIG: &str = include_str!("default.json");
+/// JSON flavour of the Windows starter config.
+#[cfg(windows)]
+pub const DEFAULT_JSON_CONFIG: &str = include_str!("default.windows.json");
 
 /// Resolve the active configuration file path.
 pub fn find_config_path(explicit: Option<&Path>) -> PathBuf {

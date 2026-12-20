@@ -15,6 +15,9 @@ use phrasehook_core::engine::{DetectionEvent, unix_now};
 use phrasehook_core::util::hostname;
 use serde_json::{Value, json};
 
+/// Text no shell may take apart: quotes of every kind, variables, separators.
+const TRICKY: &str = "it's \"$HOME\" & %PATH% ‘curly’ `tick`; echo no";
+
 fn sample_event(actions: Vec<ActionConfig>) -> DetectionEvent {
     let trigger = Arc::new(CompiledTrigger {
         trigger_id: "rule_0".to_string(),
@@ -22,7 +25,11 @@ fn sample_event(actions: Vec<ActionConfig>) -> DetectionEvent {
         canonical_phrase: "Hey, Newton".to_string(),
         name: "Newton".to_string(),
         actions,
-        vars: [("room".to_string(), json!("office"))].into(),
+        vars: [
+            ("room".to_string(), json!("office")),
+            ("tricky".to_string(), json!(TRICKY)),
+        ]
+        .into(),
         ..Default::default()
     });
     let variant = Arc::new(CompiledVariant {
@@ -64,14 +71,25 @@ fn template_rendering_and_filters() {
     );
 }
 
+/// A shell command writing `text` (shell syntax) to `path`: POSIX sh, or PowerShell on Windows.
+fn write_command(text: &str, path: &std::path::Path) -> String {
+    if cfg!(windows) {
+        format!("[IO.File]::WriteAllText('{}', {text})", path.display())
+    } else {
+        format!("printf '%s' {text} > '{}'", path.display())
+    }
+}
+
 #[test]
 fn command_execution_and_env_vars() {
     let dir = tempfile::tempdir().unwrap();
     let out_file = dir.path().join("result.txt");
-    let mut action = ActionConfig::command(format!(
-        "printf '%s|%s|%s' \"$PHRASEHOOK_PHRASE\" \"$PHRASEHOOK_NAME\" '{{{{matched}}}}' > {}",
-        out_file.display()
-    ));
+    let text = if cfg!(windows) {
+        r#""$env:PHRASEHOOK_PHRASE|$env:PHRASEHOOK_NAME|{{matched}}""#
+    } else {
+        r#""$PHRASEHOOK_PHRASE|$PHRASEHOOK_NAME|{{matched}}""#
+    };
+    let mut action = ActionConfig::command(write_command(text, &out_file));
     action.background = false;
     let ev = sample_event(vec![action]);
 
@@ -89,21 +107,59 @@ fn command_execution_and_env_vars() {
 }
 
 #[test]
+fn shell_filter_survives_the_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_file = dir.path().join("quoted.txt");
+    let mut action = ActionConfig::command(write_command("{{tricky|shell}}", &out_file));
+    action.background = false;
+    execute_event_actions(&sample_event(vec![action]), None, false);
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), TRICKY);
+
+    // A plain word too: PowerShell would run a bare one as a command where it reads an
+    // expression, as in this method call.
+    let plain_file = dir.path().join("plain.txt");
+    let mut action = ActionConfig::command(write_command("{{name|shell}}", &plain_file));
+    action.background = false;
+    execute_event_actions(&sample_event(vec![action]), None, false);
+    assert_eq!(std::fs::read_to_string(&plain_file).unwrap(), "Newton");
+}
+
+#[test]
 fn args_command_with_env_cwd_and_background_detach() {
     let dir = tempfile::tempdir().unwrap();
 
     // Foreground argv command: custom env + cwd, no shell involved.
-    let mut fg = ActionConfig::args(["sh", "-c", "printf '%s' \"$GREETING\" > fg.txt"]);
+    let (fg_args, fg_summary): (&[&str], &str) = if cfg!(windows) {
+        (
+            &[
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[IO.File]::WriteAllText(\"$PWD\\fg.txt\", $env:GREETING)",
+            ],
+            r#"powershell '-NoProfile' '-Command' '[IO.File]::WriteAllText("$PWD\fg.txt", $env:GREETING)'"#,
+        )
+    } else {
+        (
+            &["sh", "-c", "printf '%s' \"$GREETING\" > fg.txt"],
+            "sh -c 'printf '\"'\"'%s'\"'\"' \"$GREETING\" > fg.txt'",
+        )
+    };
+    let mut fg = ActionConfig::args(fg_args.iter().copied());
     fg.background = false;
     fg.cwd = Some(dir.path().to_string_lossy().into_owned());
     fg.env = [("GREETING".to_string(), "hi {{name}}".to_string())].into();
 
     // Background shell command runs detached; poll for its output.
     let bg_file = dir.path().join("bg.txt");
-    let bg = ActionConfig::command(format!("printf '{{{{matched}}}}' > {}", bg_file.display()));
+    let bg = ActionConfig::command(write_command("'{{matched}}'", &bg_file));
 
     // A failing/timing-out action must not prevent later actions from running.
-    let mut slow = ActionConfig::command("sleep 5");
+    let mut slow = ActionConfig::command(if cfg!(windows) {
+        "Start-Sleep 5"
+    } else {
+        "sleep 5"
+    });
     slow.background = false;
     slow.timeout = Some(0.1);
 
@@ -111,16 +167,13 @@ fn args_command_with_env_cwd_and_background_detach() {
     let started = std::time::Instant::now();
     let rendered = execute_event_actions(&ev, None, false);
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
-    assert_eq!(
-        rendered[1].summary,
-        "sh -c 'printf '\"'\"'%s'\"'\"' \"$GREETING\" > fg.txt'"
-    );
+    assert_eq!(rendered[1].summary, fg_summary);
 
     assert_eq!(
         std::fs::read_to_string(dir.path().join("fg.txt")).unwrap(),
         "hi Newton"
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::fs::read_to_string(&bg_file)
         .unwrap_or_default()
         .is_empty()

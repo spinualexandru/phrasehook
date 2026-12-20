@@ -28,3 +28,8 @@ dist engine="podman":
         -v phrasehook-dist-git:/usr/local/cargo/git \
         -e CARGO_TARGET_DIR=/src/target/dist/cargo \
         phrasehook-dist-build packaging/build.sh
+
+# Build the Windows release zip and installer into target/dist/ (run on Windows, x86_64 or
+# ARM64). Pass -InstallInnoSetup to fetch Inno Setup, or -NoInstaller to skip the installer.
+dist-windows *args:
+    pwsh -NoProfile -File packaging/windows/build.ps1 {{args}}
