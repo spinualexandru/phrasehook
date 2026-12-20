@@ -384,9 +384,17 @@ mod tests {
         );
     }
 
+    fn assert_owner_only(stream: &Stream) {
+        // Verify the numeric SID first. SDDL can abbreviate it (e.g. LA on CI).
+        pipe::verify_owner(stream).unwrap();
+        let sddl = security_of(stream);
+        let (owner, dacl) = sddl.strip_prefix("O:").unwrap().split_once("D:").unwrap();
+        // One entry, full access for the verified owner, and nothing inherited.
+        assert_eq!(dacl, format!("P(A;;FA;;;{owner})"));
+    }
+
     #[test]
     fn the_control_pipe_lets_in_only_its_owner() {
-        let sid = pipe::user_sid().unwrap();
         let path = PathBuf::from(format!(
             r"\\.\pipe\phrasehook-test-security-{}",
             std::process::id()
@@ -398,12 +406,10 @@ mod tests {
             .unwrap();
         let client = Stream::connect(socket_name(&path).unwrap()).unwrap();
 
-        pipe::verify_owner(&client).unwrap();
-        // One entry, the user's (`FA`: all the access a pipe has), and nothing inherited.
-        assert_eq!(security_of(&client), format!("O:{sid}D:P(A;;FA;;;{sid})"));
+        assert_owner_only(&client);
         // Every later instance of the pipe is as closed as the first.
         drop(listener.accept().unwrap());
         let second = Stream::connect(socket_name(&path).unwrap()).unwrap();
-        assert_eq!(security_of(&second), format!("O:{sid}D:P(A;;FA;;;{sid})"));
+        assert_owner_only(&second);
     }
 }
