@@ -1019,7 +1019,7 @@ fn rules(editor: &Editor, file: &ConfigFile, open: Option<&Completion>, k: &Kit)
         .child(
             Button::new("Add phrase")
                 .icon(&glyphs::PLUS)
-                .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                .on_press(|s: &mut State, tx: &mut Tx| {
                     if let Some(id) = s.phrases.add_rule() {
                         // The new card lands below the fold of a full list.
                         tx.scroll_into_view(format!("rule-{id}"));
@@ -1329,7 +1329,7 @@ fn add_actions(rule: u64, k: &Kit) -> El {
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .icon(&glyphs::PLUS)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 if let Some(id) = s.phrases.add_action(rule, kind) {
                     tx.scroll_into_view(format!("rule-{rule}/action-{id}"));
                 }

@@ -111,6 +111,13 @@ fn default_toml_and_json_configs_validate() {
 
     // Both starter configs describe the same settings.
     assert_eq!(cfg_toml, cfg_json);
+
+    // Keep both models single-threaded even when the config omits the thread counts.
+    let implicit = AppConfig::from_json_value(json!({})).unwrap();
+    for cfg in [&cfg_toml, &implicit] {
+        assert_eq!(cfg.engine.num_threads, 1);
+        assert_eq!(cfg.vad.num_threads, 1);
+    }
 }
 
 #[test]

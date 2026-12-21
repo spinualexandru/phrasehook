@@ -134,7 +134,7 @@ fn the_advanced_settings_open_and_save() {
     }
     press(&mut rt, "num-threads/value/input");
     key(&mut rt, Key::Up);
-    assert_eq!(file(&rt).engine.num_threads, 3);
+    assert_eq!(file(&rt).engine.num_threads, 2);
     press(&mut rt, "hangover/value/input");
     key(&mut rt, Key::Down);
     assert_eq!(file(&rt).vad.hangover_ms, 750);
@@ -148,7 +148,7 @@ fn the_advanced_settings_open_and_save() {
 
     let text = on_disk(&dir);
     for line in [
-        "num_threads = 3",
+        "num_threads = 2",
         "hangover_ms = 750 ",
         "keywords_threshold = 0.3 ",
         "precision = \"fp32\"",

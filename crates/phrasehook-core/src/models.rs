@@ -118,20 +118,24 @@ fn download_file(url: &str, dest: &Path, mut progress: Progress) -> Result<()> {
     builder.permissions(fs::Permissions::from_mode(0o666));
     let mut out = builder.tempfile_in(parent)?;
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(60))
-        .timeout_read(Duration::from_secs(60))
-        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_connect(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .user_agent(concat!("phrasehook/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
     let resp = agent
         .get(url)
-        .set("User-Agent", "phrasehook/0.1")
         .call()
         .map_err(|err| anyhow!("Download failed for {url}: {err}"))?;
     let total = resp
-        .header("Content-Length")
+        .headers()
+        .get("Content-Length")
+        .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
 
-    let mut reader = resp.into_reader();
+    let mut reader = resp.into_body().into_reader();
     let mut buf = vec![0u8; 128 * 1024];
     let mut downloaded = 0u64;
     loop {

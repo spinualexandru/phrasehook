@@ -85,6 +85,8 @@ phrase = "Goodnight, Newton"
 
 The starter config from `phrasehook init` explains the other settings in its comments: the model, how sensitive it is, and which microphone it uses. `phrasehook phrases` shows every phrase phrasehook is listening for.
 
+**High CPU while idle?** Older starter configs set `num_threads = 2` under `[engine]`. Set it to `1` (the new default) or choose **General → Engine → Advanced → Threads** in the settings window. Extra model threads can spend CPU time waiting for audio.
+
 **Heard wrong, or not at all?** Add the way it comes out to `may_sound_like`, spelled as it sounds. Made-up words are fine.
 
 ### Actions

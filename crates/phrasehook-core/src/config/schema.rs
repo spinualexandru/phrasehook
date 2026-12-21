@@ -48,7 +48,9 @@ impl Default for EngineConfig {
         Self {
             model: "gigaspeech-en".to_string(),
             precision: Precision::Int8,
-            num_threads: 2,
+            // Each of the three transducer sessions can keep its own workers spinning
+            // between chunks. One thread runs inference on the calling thread alone.
+            num_threads: 1,
             max_active_paths: 4,
             keywords_score: 1.5,
             keywords_threshold: 0.25,

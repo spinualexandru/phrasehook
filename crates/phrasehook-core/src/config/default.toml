@@ -8,7 +8,7 @@
 #   "zh-en"         -> Bilingual Chinese + English Zipformer 3M (~31 MB)
 model = "gigaspeech-en"
 precision = "int8"
-num_threads = 2
+num_threads = 1           # Extra inference threads can use CPU even when the room is quiet
 keywords_score = 1.5      # Token boost (higher = easier to trigger)
 keywords_threshold = 0.25 # Acoustic threshold 0.0-1.0 (lower = more sensitive)
 cooldown = 2.0            # Seconds before the same wake phrase can fire again

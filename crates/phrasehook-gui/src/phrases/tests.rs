@@ -202,7 +202,7 @@ fn a_file_changed_behind_the_window_is_not_overwritten() {
     let (mut rt, dir) = window(DEFAULT_TOML_CONFIG);
     let switch = format!("{}/enabled", rule(&rt, 1));
     press(&mut rt, &switch);
-    let outside = DEFAULT_TOML_CONFIG.replace("num_threads = 2", "num_threads = 4");
+    let outside = format!("{DEFAULT_TOML_CONFIG}\n# Edited externally\n");
     std::fs::write(dir.path().join("config.toml"), &outside).unwrap();
 
     press(&mut rt, "save");

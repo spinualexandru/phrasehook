@@ -763,14 +763,19 @@ fn run_webhook_action(item: &RenderedAction, ctx: &TemplateContext) -> Result<()
         ));
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs_f64(act.timeout.unwrap_or(5.0)))
-        .build();
-    let mut request = agent.request(&act.method.to_uppercase(), url);
-    for (key, value) in &headers {
-        request = request.set(key, value);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .allow_non_standard_methods(true)
+        .timeout_global(Some(Duration::from_secs_f64(act.timeout.unwrap_or(5.0))))
+        .build()
+        .into();
+    let mut request = ureq::http::Request::builder()
+        .method(act.method.to_uppercase().as_str())
+        .uri(url);
+    for (key, value) in headers {
+        request = request.header(key, value);
     }
-    let response = request.send_bytes(&data).map_err(|err| anyhow!("{err}"))?;
+    let response = agent.run(request.body(data)?)?;
     log::info!("Webhook {url} -> HTTP {}", response.status());
     Ok(())
 }
