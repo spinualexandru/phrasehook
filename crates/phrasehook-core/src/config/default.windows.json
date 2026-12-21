@@ -2,7 +2,7 @@
   "engine": {
     "model": "gigaspeech-en",
     "precision": "int8",
-    "num_threads": 2,
+    "num_threads": 1,
     "keywords_score": 1.5,
     "keywords_threshold": 0.25,
     "cooldown": 2.0

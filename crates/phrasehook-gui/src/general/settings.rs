@@ -125,7 +125,7 @@ impl Number {
     fn about(self) -> &'static str {
         match self {
             Number::Cooldown => "How long before the same phrase can fire again.",
-            Number::NumThreads => "CPU threads the wake word model runs on.",
+            Number::NumThreads => "Use 1 for low idle CPU usage.",
             Number::KeywordsScore => "How much phrases are boosted. Higher triggers more easily.",
             Number::KeywordsThreshold => {
                 "The confidence a match needs, 0 to 1. Lower is more sensitive."
