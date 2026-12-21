@@ -6,7 +6,7 @@ Building, testing, packaging and releasing phrasehook, and how its parts work. F
 
 Requirements:
 
-- Rust 1.88 or newer (`cargo`) and a C++ runtime (`libstdc++`).
+- Rust 1.99 or newer (`cargo`) and a C++ runtime (`libstdc++`).
 - Network access on the first build: the `sherpa-onnx` crate downloads its prebuilt static libraries (sherpa-onnx + ONNX Runtime), which are linked into the binary.
 - For the settings window (the default `gui` feature): `libxkbcommon` and `wayland` at build time.
 - At runtime on Linux: `pw-cat` (PipeWire) or `parec` (PulseAudio) for capture. Optional: a notification daemon (any desktop has one) for notifications, and `pw-play` / `paplay` / `aplay` for sounds.
@@ -76,7 +76,7 @@ A save changes only what was edited: comments, key order and every setting the p
 
 The window's Wayland `app_id` / X11 class is `io.github.spinualexandru.phrasehook`, for compositor window rules.
 
-Rune is pinned to one commit in the root `Cargo.toml`, under `[workspace.dependencies]`, and `[patch.crates-io]` in the same file repeats that commit; change them together.
+Keep `rune` and `rune-kit` pinned to the same commit under `[workspace.dependencies]` in the root `Cargo.toml`.
 
 ## Packaging
 

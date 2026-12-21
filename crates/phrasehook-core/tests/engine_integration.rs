@@ -203,6 +203,30 @@ fn silero_vad_stays_idle_on_silence() {
 }
 
 #[test]
+fn engines_can_start_and_stop_concurrently() {
+    downloaded_models();
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        for (keywords, vad) in [(true, false), (false, true), (true, true)] {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                let cfg = AppConfig::from_json_value(json!({
+                    "vad": {"enabled": vad},
+                    "phrases": [{"phrase": "Hey computer", "enabled": keywords}],
+                }))
+                .unwrap();
+                for _ in 0..2 {
+                    let mut engine = WakeWordEngine::new(&cfg, None, false).unwrap();
+                    assert_eq!(!engine.compiled_keywords.is_empty(), keywords);
+                    assert!(engine.process_chunk(&[0.0; 1024]).is_empty());
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn engine_without_phrases_is_idle() {
     downloaded_models();
     let cfg = AppConfig::from_json_value(json!({"vad": {"enabled": false}})).unwrap();

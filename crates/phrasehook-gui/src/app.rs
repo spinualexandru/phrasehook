@@ -397,11 +397,7 @@ pub fn run(config: Option<PathBuf>, rune_args: Vec<String>) {
         })
         .app_id(APP_ID)
         .float_on_open()
-        .window_options(WindowOptions {
-            transparent: true,
-            borderless: true,
-            ..Default::default()
-        });
+        .window_options(WindowOptions::default().transparent(true).borderless(true));
     if in_tray {
         // Closing hides the window into the tray, and lets go of the GPU while it waits there.
         app = app.keep_running().release_gpu_when_closed();

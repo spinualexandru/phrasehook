@@ -340,7 +340,7 @@ fn saving_refuses_to_overwrite_an_outside_edit() {
     let path = dir.path().join("config.toml");
     std::fs::write(&path, DEFAULT_TOML_CONFIG).unwrap();
     let mut file = ConfigFile::load(&path).unwrap();
-    let outside = DEFAULT_TOML_CONFIG.replace("num_threads = 2", "num_threads = 4");
+    let outside = format!("{DEFAULT_TOML_CONFIG}\n# Edited externally\n");
     std::fs::write(&path, &outside).unwrap();
 
     let rules = file.rules.clone();
