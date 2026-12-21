@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
@@ -44,6 +44,28 @@ struct Spotter {
     kws: KeywordSpotter,
 }
 
+// ONNX Runtime can start a new environment before the last one's default logger
+// has been destroyed. Both sherpa models share that process-wide environment.
+fn lock_model_lifecycle() -> MutexGuard<'static, ()> {
+    static LIFECYCLE: Mutex<()> = Mutex::new(());
+    LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Default)]
+struct NativeModels {
+    spotter: Option<Spotter>,
+    vad: Option<VoiceActivityDetector>,
+}
+
+impl Drop for NativeModels {
+    fn drop(&mut self) {
+        let _guard = lock_model_lifecycle();
+        // Run both native destructors before the guard drops, including on partial startup.
+        drop(self.spotter.take());
+        drop(self.vad.take());
+    }
+}
+
 /// Streaming open-vocabulary wake word spotter with optional Silero VAD gating.
 pub struct WakeWordEngine {
     pub config: AppConfig,
@@ -54,10 +76,9 @@ pub struct WakeWordEngine {
 
     sample_rate: i32,
     variant_by_id: HashMap<String, Arc<CompiledVariant>>,
-    spotter: Option<Spotter>,
+    models: NativeModels,
 
     // Optional Silero VAD pre-gating
-    vad: Option<VoiceActivityDetector>,
     vad_window_size: usize,
     vad_pending: Vec<f32>,
     pre_roll: VecDeque<Vec<f32>>,
@@ -99,9 +120,9 @@ impl WakeWordEngine {
             .map(|item| (item.variant.keyword_id.clone(), Arc::clone(&item.variant)))
             .collect();
 
-        let spotter = if compiled_keywords.is_empty() {
+        let mut models = NativeModels::default();
+        if compiled_keywords.is_empty() {
             log::warn!("No enabled/valid wake phrases configured; engine is idle.");
-            None
         } else {
             let mut kws_cfg = KeywordSpotterConfig::default();
             kws_cfg.feat_config.sample_rate = sample_rate;
@@ -118,6 +139,7 @@ impl WakeWordEngine {
             kws_cfg.keywords_threshold = config.engine.keywords_threshold as f32;
             kws_cfg.keywords_buf = Some(KeywordTokenizer::keywords_text(&compiled_keywords));
 
+            let _guard = lock_model_lifecycle();
             let kws = KeywordSpotter::create(&kws_cfg).ok_or_else(|| {
                 anyhow!(
                     "Failed to initialize the sherpa-onnx keyword spotter for model '{}' ({}).",
@@ -126,10 +148,9 @@ impl WakeWordEngine {
                 )
             })?;
             let stream = kws.create_stream();
-            Some(Spotter { stream, kws })
-        };
+            models.spotter = Some(Spotter { stream, kws });
+        }
 
-        let mut vad = None;
         let vad_window_size = 512usize;
         if config.vad.enabled {
             let vad_model_path = ensure_silero_vad(models_dir, auto_download, None)?;
@@ -147,7 +168,8 @@ impl WakeWordEngine {
                 provider: Some(config.engine.provider.clone()),
                 ..Default::default()
             };
-            vad = Some(
+            let _guard = lock_model_lifecycle();
+            models.vad = Some(
                 VoiceActivityDetector::create(&vad_cfg, 20.0).ok_or_else(|| {
                     anyhow!(
                         "Failed to initialize Silero VAD from {}.",
@@ -167,8 +189,7 @@ impl WakeWordEngine {
             warnings,
             sample_rate,
             variant_by_id,
-            spotter,
-            vad,
+            models,
             vad_window_size,
             vad_pending: Vec::new(),
             pre_roll: VecDeque::new(),
@@ -184,7 +205,7 @@ impl WakeWordEngine {
     }
 
     pub fn is_speech_active(&self) -> bool {
-        if self.vad.is_some() {
+        if self.models.vad.is_some() {
             self.vad_active
         } else {
             true
@@ -197,10 +218,10 @@ impl WakeWordEngine {
 
     /// Reset streaming KWS and VAD buffers.
     pub fn reset(&mut self) {
-        if let Some(spotter) = &self.spotter {
+        if let Some(spotter) = &self.models.spotter {
             spotter.kws.reset(&spotter.stream);
         }
-        if let Some(vad) = &self.vad {
+        if let Some(vad) = &self.models.vad {
             vad.reset();
         }
         self.vad_pending.clear();
@@ -235,7 +256,7 @@ impl WakeWordEngine {
     }
 
     fn decode_kws(&mut self, events: &mut Vec<DetectionEvent>) {
-        let Some(spotter) = &self.spotter else {
+        let Some(spotter) = &self.models.spotter else {
             return;
         };
 
@@ -282,7 +303,7 @@ impl WakeWordEngine {
     }
 
     fn feed_kws(&mut self, samples: &[f32], events: &mut Vec<DetectionEvent>) {
-        let Some(spotter) = &self.spotter else {
+        let Some(spotter) = &self.models.spotter else {
             return;
         };
         if samples.is_empty() {
@@ -293,7 +314,7 @@ impl WakeWordEngine {
     }
 
     fn reset_kws_stream(&self) {
-        if let Some(spotter) = &self.spotter {
+        if let Some(spotter) = &self.models.spotter {
             spotter.kws.reset(&spotter.stream);
         }
     }
@@ -305,7 +326,7 @@ impl WakeWordEngine {
             return events;
         }
 
-        if self.vad.is_none() {
+        if self.models.vad.is_none() {
             self.total_samples += samples.len() as u64;
             self.feed_kws(samples, &mut events);
             return events;
@@ -324,7 +345,7 @@ impl WakeWordEngine {
             self.total_samples += ws as u64;
 
             let speaking = {
-                let Some(vad) = &self.vad else { break };
+                let Some(vad) = &self.models.vad else { break };
                 vad.accept_waveform(window);
                 // Drain accumulated segments so the VAD ring buffer never grows unbounded
                 while !vad.is_empty() {
@@ -366,26 +387,26 @@ impl WakeWordEngine {
     /// Finalize decoding at end-of-stream (for WAV file processing).
     pub fn flush(&mut self) -> Vec<DetectionEvent> {
         let mut events = Vec::new();
-        if self.spotter.is_none() {
+        if self.models.spotter.is_none() {
             return events;
         }
 
         if !self.vad_pending.is_empty() {
             let pending = std::mem::take(&mut self.vad_pending);
             self.total_samples += pending.len() as u64;
-            if self.vad.is_none() || self.vad_active {
+            if self.models.vad.is_none() || self.vad_active {
                 self.feed_kws(&pending, &mut events);
             }
         }
 
-        if self.vad.is_none() || self.vad_active {
+        if self.models.vad.is_none() || self.vad_active {
             let tail = vec![0.0f32; (0.66 * f64::from(self.sample_rate)) as usize];
-            if let Some(spotter) = &self.spotter {
+            if let Some(spotter) = &self.models.spotter {
                 spotter.stream.accept_waveform(self.sample_rate, &tail);
                 spotter.stream.input_finished();
             }
             self.decode_kws(&mut events);
-            if let Some(spotter) = &mut self.spotter {
+            if let Some(spotter) = &mut self.models.spotter {
                 spotter.stream = spotter.kws.create_stream();
             }
             self.vad_active = false;
