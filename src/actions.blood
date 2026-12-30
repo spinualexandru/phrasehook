@@ -1,0 +1,324 @@
+namespace phrasehook
+
+pub struct ActionJob {
+    pub actions: Vec<Action>
+    pub context: Map<str, str>
+    pub env: Map<str, str>
+    pub home: str
+    pub sounds: str
+    pub player: str
+    pub dry_run: bool
+    pub log_file: str = ""
+}
+
+/// Keep only the diagnostic context needed when a background action exits.
+pub struct ActionChild {
+    priv child: std.sys.IoChild
+    priv program: str
+    priv log_file: str
+}
+
+pub fn detection_context(event: Detection) -> Map<str, str> needs { std.sys.Env } {
+    let ctx: Map<str, str> = Map.new()
+    event.trigger.vars.for_each { key, value =>
+        ctx.insert(key.clone(), value.clone())
+        ctx.insert("var.$key", value.clone())
+    }
+    ctx.insert("name", event.trigger.name.clone())
+    ctx.insert("phrase", event.trigger.phrase.clone())
+    ctx.insert("matched", event.variant.spoken.clone())
+    ctx.insert("trigger_id", event.trigger.id.clone())
+    ctx.insert("hostname", std.sys.Env.hostname() ?? "")
+    ctx.insert("user", std.sys.Env.var("USER") ?? (std.sys.Env.var("USERNAME") ?? ""))
+    ctx.insert("timestamp", std.time.format_rfc3339(std.time.Timestamp { ns: (event.detected_at * 1.0e9).to_i64() }))
+    ctx
+}
+
+pub fn action_job(event: Detection, feedback: FeedbackConfig, dry_run: bool) -> ActionJob
+    needs { std.sys.Env, std.sys.Fs } {
+    let actions: Vec<Action> = []
+    if feedback.sound is .Some(sound) { actions.push(Action { kind: "sound", sound: sound.clone() }) }
+    if feedback.notify { actions.push(Action { kind: "notify", body: "Heard '{{phrase}}'" }) }
+    for action in event.trigger.actions { actions.push(action.clone()) }
+    let env: Map<str, str> = Map.new()
+    for (key, value) in std.sys.Env.vars() { env.insert(key.clone(), value.clone()) }
+    let ctx = detection_context(event)
+    for key in ["phrase", "matched", "name", "trigger_id", "hostname", "user", "timestamp"] {
+        env.insert("PHRASEHOOK_${std.text.upper(key)}", ctx.lookup(key) ?? "")
+    }
+    let player = ""
+    for name in ["pw-play", "paplay", "ffplay", "aplay"] {
+        if std.sys.which(name, .BinaryOnly).is_some() { player = name.clone()
+            break }
+    }
+    ActionJob { actions, context: ctx, env, home: std.sys.home_dir() ?? ".",
+        sounds: std.path.join(data_dir(), "sounds"), player, dry_run: dry_run || event.suppressed }
+}
+
+pub fn powershell_command(script: str) -> std.sys.Command {
+    let utf16 = std.utf16.utf8_to_utf16(script)
+    let bytes = std.bytes.Bytes.new()
+    for unit in utf16 { bytes.push_u16_le(unit) }
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-EncodedCommand", std.enc.base64_str(bytes.view_of(), .Standard)]
+    cmd
+}
+
+pub fn action_shell(script: str) -> std.sys.Command {
+    if std.os.target() is .Windows { powershell_command(script) }
+    else {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", script.clone()]
+        cmd
+    }
+}
+
+priv fn job_path(job: ActionJob, text: str) -> str {
+    let path = render_template(text, job.context, std.os.target() is .Windows)
+    if path == "~" { job.home.clone() }
+    else if path.starts_with("~/") || path.starts_with("~\\") { std.path.join(job.home, path[2..path.len()].clone()) }
+    else { path }
+}
+
+pub fn action_command(action: Action, job: ActionJob) -> std.sys.Command fails { Error } {
+    let windows = std.os.target() is .Windows
+    let cmd = if action.command is .Some(script) { action_shell(render_template(script, job.context, windows)) }
+    else {
+        let args = action.args ?? []
+        argv_command([render_template(arg, job.context, windows) for arg in args])?
+    }
+    if action.cwd is .Some(path) { cmd.cwd = job_path(job, path) }
+    let env = job.env.clone()
+    action.env.for_each { key, value => env.insert(key.clone(), render_template(value, job.context, windows)) }
+    let entries: Vec<str> = []
+    env.for_each { key, value => entries.push("$key=$value") }
+    cmd.env = .Some(move entries)
+    cmd.stdout = .Null
+    cmd.stderr = if action.background || job.log_file.is_empty() { .Inherit } else { .Capture }
+    if action.timeout is .Some(seconds) { cmd.timeout_ns = std.num.min(seconds * 1.0e9, 1.0e18).to_u64() }
+    cmd
+}
+
+/// Reproduces Phrasehook's existing short notification effects.
+pub fn tone_wav(name: str) -> Vec<u8> fails { audio.Error } {
+    let notes: Vec<(f32, f32, f32, f32)> = match name {
+        "ding" => [(880.0, 0.0, 0.22, 0.35)],
+        "pop" => [(520.0, 0.0, 0.07, 0.35), (780.0, 0.05, 0.08, 0.30)],
+        _ => [(587.33, 0.0, 0.14, 0.28), (880.0, 0.09, 0.22, 0.32)],
+    }
+    let n: u64 = match name { "ding" => 5760, "pop" => 3600, _ => 7920 }
+    let samples: Vec<f32> = Vec.filled(n, 0.0)
+    for (hz, start, duration, amplitude) in notes {
+        let begin = (start * 24000.0).to_u64()
+        let count = std.num.min((duration * 24000.0).to_u64(), n - begin)
+        for i in 0..count {
+            let t = i.to_f32() / 24000.0
+            let phase = 2.0 * std.f32.PI * hz * t
+            samples[begin + i] += amplitude * std.num.min(t / 0.012, 1.0) *
+                (-t * 6.5 / std.num.max(duration, 0.05)).exp() * (phase.sin() + 0.25 * (2.0 * phase).sin())
+        }
+    }
+    audio.encode_wav_mono_i16(samples, 24000)?
+}
+
+pub fn sound_command(action: Action, job: ActionJob) -> std.sys.Command
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, audio.Error } {
+    let sound = render_template(action.sound, job.context, std.os.target() is .Windows)
+    let path = if sound == "chime" || sound == "ding" || sound == "pop" {
+        std.sys.Fs.make_dir_all(job.sounds)?
+        let path = std.path.join(job.sounds, "$sound.wav")
+        if !std.sys.Fs.exists(path)? { std.sys.Fs.write(path, tone_wav(sound)?)? }
+        path
+    } else { job_path(job, sound) }
+    if std.os.target() is .Windows {
+        // SoundPlayer is the system WAV player; a temporary scaled WAV preserves volume.
+        let wav = audio.decode_wav_mono(std.sys.Fs.read(path)?)?
+        for x in mut wav.samples { x *= action.volume.to_f32() }
+        std.sys.Fs.make_dir_all(job.sounds)?
+        let (pid, nonce) = std.sys.Fs.temp_seed(path)
+        let scaled = std.path.join(job.sounds, ".play-$pid-$nonce.wav")
+        std.sys.Fs.write(scaled, audio.encode_wav_mono_i16(wav.samples, wav.sample_rate)?)?
+        let quoted = "'${scaled.replace("'", "''")}'"
+        return powershell_command("try { (New-Object Media.SoundPlayer $quoted).PlaySync() } finally { Remove-Item -LiteralPath $quoted }")
+    }
+    match job.player {
+        "pw-play" => argv_command(["pw-play", "--volume", "${action.volume}", path])?,
+        "paplay" => argv_command(["paplay", "--volume=${(action.volume * 65536.0).to_u64()}", path])?,
+        "ffplay" => argv_command(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-volume", "${(action.volume * 100.0).to_u64()}", path])?,
+        "aplay" => argv_command(["aplay", "-q", path])?,
+        _ => fail Error { message: "No sound player installed" },
+    }
+}
+
+pub fn notify_command(action: Action, job: ActionJob) -> std.sys.Command fails { Error } {
+    let windows = std.os.target() is .Windows
+    let title = render_template(action.title, job.context, windows)
+    let body = render_template(action.body, job.context, windows)
+    if windows {
+        let title = "'${title.replace("'", "''")}'"
+        let body = "'${body.replace("'", "''")}'"
+        return powershell_command("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime] > $$null; [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime] > $$null; $$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; $$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text></text><text></text></binding></visual></toast>'); $$nodes = $$xml.GetElementsByTagName('text'); $$nodes.Item(0).AppendChild($$xml.CreateTextNode($title)) > $$null; $$nodes.Item(1).AppendChild($$xml.CreateTextNode($body)) > $$null; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('io.github.spinualexandru.phrasehook').Show([Windows.UI.Notifications.ToastNotification]::new($$xml))")
+    }
+    let args: Vec<str> = ["notify-send", "--app-name=phrasehook", "--urgency=${action.urgency}"]
+    if action.icon is .Some(icon) { args.push("--icon=${render_template(icon, job.context, windows)}") }
+    args.push("--")
+    args.push(title)
+    args.push(body)
+    argv_command(args)?
+}
+
+pub fn webhook_request(action: Action, job: ActionJob) -> http.ClientRequest fails { Error } {
+    let windows = std.os.target() is .Windows
+    let method: http.Method = match std.text.upper(action.method) {
+        "GET" => .Get, "POST" => .Post, "PUT" => .Put, "PATCH" => .Patch, "DELETE" => .Delete,
+        "HEAD" => .Head, "OPTIONS" => .Options, _ => fail Error { message: "Unknown HTTP method: ${action.method}" },
+    }
+    let payload = if action.payload.is_null() {
+        let fields: Map<str, str> = Map.new()
+        for key in ["phrase", "matched", "name", "hostname", "user", "timestamp"] {
+            fields.insert(key.clone(), job.context.lookup(key) ?? "")
+        }
+        std.json.encode(fields)
+    } else {
+        let rendered = render_json(action.payload, job.context, windows)
+        rendered.as_str() ?? rendered.encode()
+    }
+    let request = http.ClientRequest.new(method, render_template(action.url ?? "", job.context, windows))
+    let req = if action.payload.is_str() { request.with_text_body(payload) } else { request.with_json_body(payload) }
+    req.timeout.total_ms = ((action.timeout ?? 10.0) * 1000.0).to_u64()
+    action.headers.for_each { key, value =>
+        req.headers.set(key, render_template(value, job.context, windows)) catch { _ => fail Error { message: "Invalid webhook header: $key" } }
+    }
+    req
+}
+
+/// Render the destination without launching helpers, writing sounds or exposing
+/// webhook headers or environment overrides. JSON preserves argument boundaries.
+pub fn action_preview(action: Action, job: ActionJob) -> str {
+    let windows = std.os.target() is .Windows
+    match action.kind {
+        "command" => {
+            if action.command is .Some(script) { render_template(script, job.context, windows) }
+            else {
+                let args = action.args ?? []
+                std.json.encode([render_template(arg, job.context, windows) for arg in args])
+            }
+        },
+        "webhook" => "${std.text.upper(action.method)} ${render_template(action.url ?? "", job.context, windows)}",
+        "notify" => "${render_template(action.title, job.context, windows)} - ${render_template(action.body, job.context, windows)}",
+        "sound" => render_template(action.sound, job.context, windows),
+        _ => action.kind.clone(),
+    }
+}
+
+priv fn action_failure(program: str, status: std.sys.Exit) -> str {
+    match status {
+        .Code(code) => "Action failed: $program exited with code $code",
+        .Signal(number) => "Action failed: $program received signal $number",
+        .Unknown => "Action failed: $program returned an unknown status",
+    }
+}
+
+pub fn execute_action(action: Action, job: ActionJob, mut children: Vec<ActionChild>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client }
+    fails { Error, std.sys.IoError, audio.Error } {
+    if job.dry_run {
+        log_line(job.log_file, "[dry-run] ${action.kind}: ${action_preview(action, job)}")
+        return
+    }
+    log_line(job.log_file, "Action: ${action.kind}")
+    if action.kind == "webhook" {
+        let request = webhook_request(action, job)?
+        let response = http.Client.execute(request) catch { e => fail Error { message: e.describe() } }
+        if !response.is_ok() { fail Error { message: "Webhook returned HTTP ${response.status}" } }
+        return
+    }
+    let cmd = match action.kind {
+        "command" => action_command(action, job)?,
+        "notify" => notify_command(action, job)?,
+        "sound" => sound_command(action, job)?,
+        _ => fail Error { message: "Unknown action: ${action.kind}" },
+    }
+    if action.background {
+        if children.len() >= 128 { fail Error { message: "Too many active background actions" } }
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true,
+        })?
+        children.push_linear(ActionChild { child, program: cmd.program.clone(), log_file: job.log_file.clone() })
+    } else {
+        let result = std.sys.Process.run_status(cmd)?
+        if result.status != .Code(0) {
+            let message = action_failure(cmd.program, result.status)
+            if !result.stderr.is_empty() { message.push(": ${result.stderr.trim()}") }
+            fail Error { message }
+        }
+    }
+}
+
+pub fn execute_job(job: ActionJob, mut children: Vec<ActionChild>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    for action in job.actions {
+        execute_action(action, job, mut children) catch {
+            Error { message } => log_line(job.log_file, message),
+            std.sys.IoError { kind, path } => log_line(job.log_file, "Action I/O error ($kind): $path"),
+            audio.Error { .. } => log_line(job.log_file, "Could not encode/decode the feedback WAV"),
+        }
+    }
+}
+
+/// Harvest an exit status before dropping the handle, including during shutdown.
+priv fn ActionChild.poll(mut pending: ActionChild) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let status = pending.child.try_wait() catch {
+        e => {
+            log_line(pending.log_file, "Could not wait for ${pending.program}: ${e.kind}")
+            return true
+        },
+    }
+    let .Some(exit) = status else { return false }
+    if exit != .Code(0) { log_line(pending.log_file, action_failure(pending.program, exit)) }
+    true
+}
+
+priv fn ActionChild.release(move pending: ActionChild)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let ActionChild { child, program, log_file } = move pending
+    // abort() kills the process group even after the shell has exited. A
+    // background command can intentionally leave a program running in that group.
+    detach_child(move child) catch {
+        error => log_line(log_file, "Could not detach $program: ${error.kind}"),
+    }
+}
+
+pub fn reap_children(mut children: Vec<ActionChild>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if children.is_empty() { return }
+    let current = std.mem.replace(mut children, Vec.new_linear<ActionChild>())
+    current.drain_with { move pending =>
+        if pending.poll() { pending.release() }
+        else { children.push_linear(move pending) }
+    }
+}
+
+pub fn finish_children(move children: Vec<ActionChild>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    children.drain_with { move pending =>
+        let _ = pending.poll()
+        pending.release()
+    }
+}
+
+pub fn action_worker(queue: std.sync.Channel<ActionJob>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    let children = Vec.new_linear<ActionChild>()
+    defer { finish_children(move children) }
+    loop {
+        reap_children(mut children)
+        match queue.recv_timeout(100000000) {
+            .Ok(job) => execute_job(job, mut children),
+            .Err(.Timeout) => {},
+            .Err(.Closed) => break,
+        }
+    }
+}

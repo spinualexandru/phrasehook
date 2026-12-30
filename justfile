@@ -1,35 +1,48 @@
+blood := if os() == "linux" { "./tools/linux-blood" } else { "blood" }
+
 default:
-    echo 'Hello, world!'
+    @just --list
 
-start:
-    cargo run -- gui
+setup:
+    python3 tools/setup.py
+    blood pkg fetch
 
-dev:
-    exec watchexec --restart --shell=none -- cargo run -- gui
+build: setup
+    mkdir -p target/blood
+    {{blood}} build -o target/blood/phrasehook
 
-install:
-    cargo run -- service install
+check: setup
+    blood check
+    blood lint
 
-status:
-    cargo run -- service status
+test: setup
+    {{blood}} test --engine native --timeout 1200
 
-uninstall:
-    cargo run -- service uninstall
+start: setup
+    {{blood}} run -- gui
 
-restart:
-    cargo run -- service restart
+dev: setup
+    exec watchexec --restart --shell=none -- {{blood}} run -- gui
 
-# Build the release tarball and AppImage into target/dist/ in an Ubuntu 22.04 container, so that
-# they run on any system with glibc 2.35 or newer. `just dist docker` uses Docker instead.
+install: build
+    target/blood/phrasehook service install
+
+status: setup
+    {{blood}} run -- service status
+
+uninstall: setup
+    {{blood}} run -- service uninstall
+
+restart: setup
+    {{blood}} run -- service restart
+
+# Build the Linux tarball and AppImage on Ubuntu 22.04 with Podman or Docker.
 dist engine="podman":
-    {{engine}} build -t phrasehook-dist-build packaging
+    {{engine}} build -f packaging/Containerfile -t phrasehook-dist-build packaging
     {{engine}} run --rm -v "$PWD:/src:Z" -w /src \
-        -v phrasehook-dist-registry:/usr/local/cargo/registry \
-        -v phrasehook-dist-git:/usr/local/cargo/git \
-        -e CARGO_TARGET_DIR=/src/target/dist/cargo \
+        -v phrasehook-dist-blood:/root/.cache/blood \
         phrasehook-dist-build packaging/build.sh
 
-# Build the Windows release zip and installer into target/dist/ (run on Windows, x86_64 or
-# ARM64). Pass -InstallInnoSetup to fetch Inno Setup, or -NoInstaller to skip the installer.
+# Build the Windows zip and installer on Windows x86_64 or ARM64.
 dist-windows *args:
     pwsh -NoProfile -File packaging/windows/build.ps1 {{args}}

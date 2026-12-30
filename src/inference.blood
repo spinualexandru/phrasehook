@@ -1,0 +1,281 @@
+namespace phrasehook
+
+// Keyword beam-search adaptation: sherpa-onnx, Apache-2.0.
+// Copyright (c) 2023 Pingfeng Luo and Xiaomi Corporation. See THIRD_PARTY.md.
+
+pub struct ModelFiles {
+    pub directory: str
+    pub encoder: str
+    pub decoder: str
+    pub joiner: str
+    pub tokens: str
+    pub tokenizer: str
+    pub bpe: bool
+}
+
+pub fn resolve_model(directory: str, precision: str) -> ModelFiles needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let paths: Vec<str> = []
+    for entry in std.sys.Fs.list(directory)? { paths.push(entry.name.clone()) }
+    paths.sort()
+    let selected: Vec<str> = []
+    for prefix in ["encoder", "decoder", "joiner"] {
+        let quantized = ""
+        let float = ""
+        for path in paths {
+            if !path.starts_with(prefix) || !path.ends_with(".onnx") { continue }
+            if path.ends_with(".int8.onnx") {
+                if quantized.is_empty() { quantized = path.clone() }
+            } else if float.is_empty() { float = path.clone() }
+        }
+        let prefer_int8 = precision == "int8" && prefix != "decoder"
+        let file = if prefer_int8 && !quantized.is_empty() { quantized }
+            else if !float.is_empty() { float } else { quantized }
+        if file.is_empty() { fail Error { message: "Missing $prefix ONNX model in $directory" } }
+        selected.push(std.path.join(directory, file))
+    }
+    let tokens = std.path.join(directory, "tokens.txt")
+    if !std.sys.Fs.exists(tokens)? { fail Error { message: "Missing $tokens" } }
+    let bpe = std.sys.Fs.exists(std.path.join(directory, "bpe.model"))?
+    let tokenizer = std.path.join(directory, if bpe { "bpe.model" }
+        else if std.sys.Fs.exists(std.path.join(directory, "en.phone"))? { "en.phone" } else { "lexicon.txt" })
+    if !std.sys.Fs.exists(tokenizer)? { fail Error { message: "Missing bpe.model or lexicon in $directory" } }
+    ModelFiles { directory: directory.clone(), encoder: selected[0].clone(), decoder: selected[1].clone(),
+        joiner: selected[2].clone(), tokens, tokenizer, bpe }
+}
+
+pub fn ModelFiles.load_tokenizer(m: ModelFiles) -> Tokenizer needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let t = Tokenizer.from_text(std.sys.Fs.read_text(m.tokens)?)?
+    if m.bpe { t.pieces = .Some(SentencePiece.parse(std.sys.Fs.read(m.tokenizer)?)?) }
+    else {
+        for line in std.sys.Fs.read_text(m.tokenizer)?.lines() {
+            let parts = line.split_whitespace()
+            if parts.len() < 2 { continue }
+            let key = std.text.upper(parts[0])
+            if !t.lexicon.contains(key) { t.lexicon.insert(key, parts.slice(1, parts.len())) }
+        }
+    }
+    t
+}
+
+pub fn load_session(path: str, threads: u64) -> onnxrt.InferenceSession
+    needs { std.sys.Fs } fails { std.sys.IoError, onnxrt.Error } {
+    onnxrt.InferenceSession.load(std.sys.Fs.read(path)?, Map.new(), onnxrt.SessionOptions { threads })?
+}
+
+pub fn infer(session: onnxrt.InferenceSession, move feeds: Map<str, onnxrt.Tensor>) -> Map<str, onnxrt.Tensor>
+    needs { std.tasks.Tasks } fails { onnxrt.Error } {
+    provide { onnxrt.Cpu } { session.run_with_provider(move feeds, [], 0)? }
+}
+
+priv fn zero_input(info: onnxrt.ValueInfo) -> onnxrt.Tensor fails { Error, onnxrt.Error } {
+    if !info.known_rank { fail Error { message: "Model input '${info.name}' needs a known rank" } }
+    let shape: Vec<u64> = []
+    let count: u64 = 1
+    for i in 0..info.dims.len() {
+        let d = if info.dims[i] < 0 { 1 } else { info.dims[i].to_u64() }
+        if d > 1000000 || count > 10000000 / std.num.max(d, 1) {
+            fail Error { message: "Streaming state '${info.name}' is too large" }
+        }
+        count *= d
+        shape.push(d)
+    }
+    if info.dtype.is_float() {
+        onnxrt.Tensor.from_floats(info.dtype, move shape, Vec.filled(count, 0.0))?
+    } else { onnxrt.Tensor.from_ints(info.dtype, move shape, Vec.filled(count, 0))? }
+}
+
+priv fn model_number(session: onnxrt.InferenceSession, name: str, fallback: u64) -> u64 fails { Error } {
+    let .Some(raw) = session.metadata().properties.lookup(name) else { return fallback }
+    std.num.parse_u64(raw) catch { _ => fail Error { message: "Invalid model metadata '$name': $raw" } }
+}
+
+priv fn take_tensor(mut values: Map<str, onnxrt.Tensor>, name: str) -> onnxrt.Tensor fails { Error } {
+    let .Some(t) = values.remove(name) else { fail Error { message: "Model did not produce '$name'" } }
+    t
+}
+
+priv struct Hypothesis {
+    pub tokens: Vec<i64>
+    pub probabilities: Vec<f32> = []
+    pub state: u64 = 0
+    pub blanks: u64 = 0
+    pub score: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Candidate {
+    pub hyp: u64
+    pub token: u64
+    pub acoustic: f32
+    pub score: f32
+}
+
+pub struct Spotter {
+    priv encoder: onnxrt.InferenceSession
+    priv decoder: onnxrt.InferenceSession
+    priv joiner: onnxrt.InferenceSession
+    priv states: Map<str, onnxrt.Tensor> = Map.new()
+    priv features: Features
+    priv pending: Vec<f32> = []
+    priv window: u64
+    priv step: u64
+    priv context: u64
+    priv blank_history: Vec<i64>
+    priv hypotheses: Vec<Hypothesis>
+    priv graph: ContextGraph
+    priv unknown: i64
+    priv paths: u64
+    priv trailing: u64
+}
+
+pub fn Spotter.open(files: ModelFiles, cfg: EngineConfig, keywords: Vec<Keyword>, phrases: Phrases, tokenizer: Tokenizer) -> Spotter
+    needs { std.sys.Fs } fails { Error, onnxrt.Error, std.sys.IoError } {
+    let encoder = load_session(files.encoder, cfg.num_threads)?
+    let decoder = load_session(files.decoder, cfg.num_threads)?
+    let joiner = load_session(files.joiner, cfg.num_threads)?
+    let model_type = encoder.metadata().properties.lookup("model_type") ?? ""
+    if model_type != "zipformer2" { fail Error { message: "Expected a streaming zipformer2 model, got '$model_type'" } }
+    let window = model_number(encoder, "T", 45)?
+    let step = model_number(encoder, "decode_chunk_len", 32)?
+    let context = model_number(decoder, "context_size", 2)?
+    if step == 0 || step > window || window > 4096 || context == 0 || context > 16 {
+        fail Error { message: "Invalid streaming model dimensions" }
+    }
+    if encoder.outputs().len() != encoder.inputs().len() || decoder.inputs().len() != 1 ||
+        decoder.outputs().is_empty() || joiner.inputs().len() != 2 || joiner.outputs().is_empty() {
+        fail Error { message: "Unexpected transducer input/output signature" }
+    }
+    let blanks: Vec<i64> = Vec.filled(context, -1)
+    blanks[context - 1] = 0
+    let s = Spotter {
+        encoder, decoder, joiner, features: Features.new(), window, step, context,
+        blank_history: blanks.clone(), hypotheses: [Hypothesis { tokens: blanks }],
+        graph: ContextGraph.new(keywords, phrases), unknown: tokenizer.tokens.lookup("<unk>") ?? -1,
+        paths: cfg.max_active_paths, trailing: cfg.num_trailing_blanks,
+    }
+    s.reset()?
+    s
+}
+
+pub fn Spotter.reset(mut s: Spotter) fails { Error, onnxrt.Error } {
+    s.states.clear()
+    for i in 1..s.encoder.inputs().len() {
+        let input = s.encoder.inputs()[i]
+        s.states.insert(input.name.clone(), zero_input(input)?)
+    }
+    s.features.reset()
+    s.pending.clear()
+    s.hypotheses = [Hypothesis { tokens: s.blank_history.clone() }]
+}
+
+pub fn Spotter.accept(mut s: Spotter, samples: [f32], keywords: Vec<Keyword>, phrases: Phrases) -> Vec<u64>
+    needs { std.tasks.Tasks } fails { Error, onnxrt.Error } {
+    let rows = s.features.accept(samples)
+    for v in rows { s.pending.push(v) }
+    let hits: Vec<u64> = []
+    let offset: u64 = 0
+    while offset + s.window * 80 <= s.pending.len() {
+        let feeds = std.mem.take(mut s.states)
+        feeds.insert(s.encoder.inputs()[0].name.clone(),
+            onnxrt.Tensor.from_f32([1, s.window, 80], s.pending.view_of()[offset..offset + s.window * 80])?)
+        let result = infer(s.encoder, move feeds)?
+        let encoded = take_tensor(mut result, s.encoder.outputs()[0].name)?
+        for i in 1..s.encoder.inputs().len() {
+            let state = take_tensor(mut result, s.encoder.outputs()[i].name)?
+            s.states.insert(s.encoder.inputs()[i].name.clone(), move state)
+        }
+        if encoded.shape().len() != 3 || encoded.shape()[0] != 1 { fail Error { message: "Invalid encoder output shape" } }
+        let frames = encoded.shape()[1]
+        let width = encoded.shape()[2]
+        let flat = encoded.to_f32()?
+        for frame in 0..frames {
+            if s.decode_frame(flat.view_of()[frame * width..(frame + 1) * width], keywords, phrases)? is .Some(ki) {
+                hits.push(ki)
+            }
+        }
+        offset += s.step * 80
+    }
+    if offset > 0 { s.pending = s.pending.slice(offset, s.pending.len()) }
+    hits
+}
+
+priv fn Spotter.decode_frame(mut s: Spotter, frame: [f32], keywords: Vec<Keyword>, phrases: Phrases) -> Option<u64>
+    needs { std.tasks.Tasks } fails { Error, onnxrt.Error } {
+    let count = s.hypotheses.len()
+    let history: Vec<i64> = []
+    let encoded: Vec<f32> = []
+    for h in s.hypotheses {
+        for i in h.tokens.len() - s.context..h.tokens.len() { history.push(h.tokens[i]) }
+        for x in frame { encoded.push(x) }
+    }
+    let feeds: Map<str, onnxrt.Tensor> = Map.new()
+    feeds.insert(s.decoder.inputs()[0].name.clone(), onnxrt.Tensor.from_ints(.Int64, [count, s.context], move history)?)
+    let decoded = infer(s.decoder, move feeds)?
+    let projected = take_tensor(mut decoded, s.decoder.outputs()[0].name)?
+    let joint: Map<str, onnxrt.Tensor> = Map.new()
+    joint.insert(s.joiner.inputs()[0].name.clone(), onnxrt.Tensor.from_f32([count, frame.len()], encoded)?)
+    joint.insert(s.joiner.inputs()[1].name.clone(), move projected)
+    let logits = infer(s.joiner, move joint)?
+    let raw = take_tensor(mut logits, s.joiner.outputs()[0].name)?
+    let values = raw.to_f32()?
+    if values.is_empty() || values.len() % count != 0 { fail Error { message: "Invalid joiner logits" } }
+    let vocab = values.len() / count
+    let top: Vec<Candidate> = []
+    for hi in 0..count {
+        let maximum: f32 = -1.0e30
+        for k in 0..vocab { maximum = std.num.max(maximum, values[hi * vocab + k]) }
+        let total: f32 = 0.0
+        for k in 0..vocab { total += (values[hi * vocab + k] - maximum).exp() }
+        let normalizer = maximum + total.ln()
+        for k in 0..vocab {
+            let acoustic = values[hi * vocab + k] - normalizer
+            let candidate = Candidate { hyp: hi, token: k, acoustic, score: acoustic + s.hypotheses[hi].score }
+            top.push(candidate)
+        }
+    }
+    top.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    let next: Vec<Hypothesis> = []
+    for i in 0..std.num.min(s.paths, top.len()) {
+        let candidate = top[i]
+        let h = s.hypotheses[candidate.hyp].clone()
+        let bonus: f32 = 0.0
+        let token = candidate.token.to_i64()
+        if token != 0 && token != s.unknown {
+            h.tokens.push(token)
+            h.probabilities.push(candidate.acoustic.exp())
+            h.blanks = 0
+            let (state, score) = s.graph.step(h.state, token)
+            h.state = state
+            bonus = score
+            if state == 0 {
+                h.tokens = s.blank_history.clone()
+                h.probabilities.clear()
+            }
+        } else { h.blanks += 1 }
+        h.score = candidate.score + bonus
+        let merged = for other in mut next {
+            if other.tokens == h.tokens {
+                let maximum = std.num.max(other.score, h.score)
+                other.score = maximum + ((other.score - maximum).exp() + (h.score - maximum).exp()).ln()
+                break true
+            }
+        } else { false }
+        if !merged { next.push(move h) }
+    }
+    next.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    let hit: Option<u64> = .None
+    if !next.is_empty() {
+        let best = next[0]
+        if s.graph.matched(best.state) is .Some((ki, length)) {
+            if best.blanks > s.trailing && best.probabilities.len() >= length {
+                let confidence: f32 = 0.0
+                for i in best.probabilities.len() - length..best.probabilities.len() { confidence += best.probabilities[i] }
+                confidence /= length.to_f32()
+                if confidence.to_f64() >= phrases.variants[keywords[ki].variant].threshold { hit = .Some(ki) }
+            }
+        }
+    }
+    if hit.is_some() { s.hypotheses = [Hypothesis { tokens: s.blank_history.clone() }] }
+    else { s.hypotheses = move next }
+    hit
+}

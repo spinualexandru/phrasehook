@@ -1,0 +1,328 @@
+namespace phrasehook
+
+priv fn settings_view(state: GuiState, width: f32) -> ui.View<GuiMessage> {
+    let view = ui.View.new<GuiMessage>(2048, width, 749.0)
+    gui_draw(state, mut view)
+    view.finish_build()
+    view
+}
+
+test "native settings pages build headlessly with navigation and editable fields" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/config.toml", STARTER_TOML)?
+        let state = GuiState.load("/config.toml", "phrasehook", "/models")?
+        for page in ["General", "Phrases", "Labs"] {
+            state.page = page.clone()
+            for width in [410.0f32, 785.0, 1248.0] {
+                let view = settings_view(state, width)
+                assert(view.decl.len() > 20)
+                assert(!view.fields.is_empty())
+                assert(view.reply.is_none())
+                let pages: Vec<str> = []
+                let save = false
+                for message in view.msgs {
+                    if message is .Page(name) { pages.push(name.clone()) }
+                    if message is .Save { save = true }
+                }
+                assert(pages == ["General", "Phrases", "Labs"])
+                assert(save)
+            }
+        }
+    }
+}
+
+test "polling leaves the settings layout, notices and download progress undisturbed" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/config.toml", STARTER_TOML)?
+        let state = GuiState.load("/config.toml", "phrasehook", "/models")?
+        state.page = "General"
+        state.message = "Changes saved."
+        state.has_status = true
+        let queue = std.sync.Channel.new<GuiWork>(4)
+        let results = std.sync.Channel.new<GuiResult>(4)
+        defer { queue.close()
+            queue.release()
+            results.close()
+            results.release() }
+        let commands = ui.Cmds.new<GuiMessage>()
+        let before = settings_view(state, 1248.0)
+        gui_update(mut state, .Poll, mut commands, queue, results)?
+        gui_update(mut state, .Poll, mut commands, queue, results)?
+        assert(queue.try_recv()?.command.args == ["status"])
+        assert(queue.try_recv().is_err())
+        let polling = settings_view(state, 1248.0)
+        assert(polling.reply.is_none())
+        assert(before.decl.id == polling.decl.id)
+        assert(before.decl.bytes == polling.decl.bytes)
+        gui_update(mut state, .Command { args: ["model", "download", "gigaspeech-en"], tag: "download-gigaspeech-en" },
+            mut commands, queue, results)?
+        assert(queue.try_recv()?.tag == "download-gigaspeech-en")
+        let both = settings_view(state, 1248.0)
+        assert((std.bytes.to_str(both.decl.bytes.view_of()) ?? "").contains("Downloading…"))
+        assert(results.send(GuiResult { tag: "status", success: false, text: "" }).is_ok())
+        gui_update(mut state, .Collect, mut commands, queue, results)?
+        let downloading = settings_view(state, 1248.0)
+        assert(both.decl.bytes == downloading.decl.bytes)
+        assert(state.message == "Changes saved." && state.pending.contains("download-gigaspeech-en"))
+        gui_update(mut state, .Poll, mut commands, queue, results)?
+        assert(queue.try_recv()?.tag == "status")
+        assert(results.send(GuiResult { tag: "download-gigaspeech-en", success: true, text: "" }).is_ok())
+        assert(results.send(GuiResult { tag: "status", success: true, text: std.json.encode(Status { detections_total: 2 }) }).is_ok())
+        gui_update(mut state, .Collect, mut commands, queue, results)?
+        assert(state.pending.is_empty() && state.message == "Changes saved.")
+        assert(state.status.ok && state.status.detections_total == 2)
+    }
+}
+
+priv fn model_commands(state: GuiState) -> Vec<str> {
+    let view = settings_view(state, 1248.0)
+    let tags: Vec<str> = []
+    for msg in view.msgs {
+        if msg is .Command { args, tag } && args[0] == "model" { tags.push(tag.clone()) }
+    }
+    tags
+}
+
+test "only missing presets offer downloads, including after switching models and reopening" {
+    provide { std.sys.MemFs } {
+        let root = "/custom/models"
+        let english = std.path.join(root, model_registry()[0].directory)
+        std.sys.Fs.make_dir_all(english)?
+        std.sys.write_text(std.path.join(english, "tokens.txt"), "partial")?
+        std.sys.write_text("/config.toml", STARTER_TOML)?
+        let state = GuiState.load("/config.toml", "phrasehook", root)?
+        state.page = "General"
+        assert(model_commands(state) == ["download-gigaspeech-en"])
+        let commands = ui.Cmds.new<GuiMessage>()
+        let _ = state.pending.insert("download-gigaspeech-en")
+        state.settings.insert("engine.model", std.json.encode("zh-en"))
+        let other = settings_view(state, 1248.0)
+        assert(!(std.bytes.to_str(other.decl.bytes.view_of()) ?? "").contains("Downloading…"))
+        assert(model_commands(state) == ["download-zh-en"])
+        for file in ["encoder.int8.onnx", "decoder.onnx", "joiner.onnx", "bpe.model"] {
+            std.sys.write_text(std.path.join(english, file), "fixture")?
+        }
+        let vad = std.path.join(root, "silero_vad.onnx")
+        std.sys.Fs.write_atomic(vad, Vec.filled(100001, 0u8).view_of())?
+        gui_result(mut state, GuiResult { tag: "download-gigaspeech-en", success: true, text: "" }, mut commands)
+        assert(model_commands(state) == ["download-zh-en"])
+        state.settings.clear()
+        assert(model_commands(state).is_empty())
+        let view = settings_view(state, 1248.0)
+        let text = std.bytes.to_str(view.decl.bytes.view_of()) ?? ""
+        assert(text.contains("Installed") && !text.contains("Download"))
+        let reopened = GuiState.load("/config.toml", "phrasehook", root)?
+        reopened.page = "General"
+        assert(model_commands(reopened).is_empty())
+        std.sys.Fs.remove(vad)?
+        gui_result(mut reopened, GuiResult { tag: "download-vad", success: false, text: "VAD failed" }, mut commands)
+        assert(reopened.message_error && model_commands(reopened) == ["download-vad"])
+        reopened.settings.insert("vad.enabled", "false")
+        assert(model_commands(reopened).is_empty())
+        reopened.settings.insert("engine.model", std.json.encode("/local/path"))
+        assert(model_commands(reopened).is_empty())
+    }
+}
+
+test "General choices preserve custom paths and remove disabled sounds from TOML" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/config.toml", STARTER_TOML)?
+        let state = GuiState.load("/config.toml", "phrasehook", "/models")?
+        state.page = "General"
+        let queue = std.sync.Channel.new<GuiWork>(1)
+        let results = std.sync.Channel.new<GuiResult>(1)
+        defer { queue.close()
+            queue.release()
+            results.close()
+            results.release() }
+        let commands = ui.Cmds.new<GuiMessage>()
+        let initial = settings_view(state, 1248.0)
+        let edits: Vec<GuiMessage> = [
+            .Manage, .Advanced,
+            .Setting { path: "engine.model", value: "/models/custom", string: true },
+            .Setting { path: "feedback.sound", value: "/sounds/test.wav", string: true },
+            .Setting { path: "vad.enabled", value: "false", string: false },
+            .Save,
+        ]
+        for edit in move edits { gui_update(mut state, move edit, mut commands, queue, results)? }
+        assert(state.config.feedback.sound == .Some("/sounds/test.wav") && !state.config.vad.enabled)
+        let expanded = settings_view(state, 410.0)
+        assert(state.manage && state.advanced && expanded.fields.len() > initial.fields.len())
+        for message in move expanded.msgs {
+            if message is .Setting { path, value, string } {
+                assert(!value.is_empty())
+                if path == "feedback.sound" && !string {
+                    gui_update(mut state, .Setting { path, value, string }, mut commands, queue, results)?
+                }
+            }
+        }
+        state.save()?
+        assert(state.config.engine.model == "/models/custom" && state.config.feedback.sound.is_none())
+        gui_update(mut state, .Setting { path: "engine.model", value: "", string: true }, mut commands, queue, results)?
+        assert((try state.document()).is_err())
+    }
+}
+
+test "settings messages save structured actions and preserve runtime state on revert" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/config.toml", STARTER_TOML)?
+        let state = GuiState.load("/config.toml", "phrasehook", "/models")?
+        let queue = std.sync.Channel.new<GuiWork>(16)
+        let results = std.sync.Channel.new<GuiResult>(32)
+        defer { queue.close()
+            queue.release()
+            results.close()
+            results.release() }
+        let commands = ui.Cmds.new<GuiMessage>()
+        let messages: Vec<GuiMessage> = [
+            .Name { index: 0, value: "Atlas" },
+            .Alias { index: 0, value: "At las, , At less" },
+            .Page("General"),
+            .Setting { path: "engine.cooldown", value: "4.5", string: false },
+            .Page("Phrases"),
+            .RuleText { index: 0, field: "phrase", value: "Wake up {{name}}" },
+            .AddAction { rule: 0, kind: "webhook" },
+            .ActionField { rule: 0, index: 2, field: "url", value: "http://localhost/hook", json: false },
+            .ActionField { rule: 0, index: 2, field: "payload", value: r#"{"name":"{{name}}"}"#, json: true },
+            .Save,
+        ]
+        for message in move messages { gui_update(mut state, move message, mut commands, queue, results)? }
+        let saved = parse_config(std.sys.Fs.read_text("/config.toml")?, false)?
+        assert(saved.names()?[0].name == "Atlas")
+        assert(saved.names()?[0].may_sound_like == ["At las", "At less"])
+        assert(saved.engine.cooldown == 4.5)
+        assert(saved.phrases[0].phrase == .Some("Wake up {{name}}"))
+        let actions = saved.phrases[0].action_list()?
+        assert(actions.len() == 3 && actions[2].url == .Some("http://localhost/hook"))
+        assert(state.original.contains("# Phrasehook"))
+        assert(state.settings.is_empty())
+        state.tray = true
+        state.visible = false
+        state.has_status = true
+        let _ = state.pending.insert("status")
+        state.devices = "default"
+        state.names[0].name = "Unsaved"
+        gui_update(mut state, .Revert, mut commands, queue, results)?
+        assert(state.names[0].name == "Atlas")
+        assert(state.tray && !state.visible && state.has_status)
+        assert(state.pending.contains("status") && state.devices == "default")
+        assert(results.send(GuiResult { tag: "status", success: true, text: std.json.encode(Status { paused: true, pid: 123 }) }).is_ok())
+        gui_update(mut state, .Collect, mut commands, queue, results)?
+        assert(state.status.paused && state.status.pid == 123 && state.pending.is_empty())
+        gui_update(mut state, .Show, mut commands, queue, results)?
+        assert(state.visible)
+        gui_update(mut state, .Close, mut commands, queue, results)?
+        assert(!state.visible && commands.is_empty())
+        state.tray = false
+        gui_update(mut state, .Close, mut commands, queue, results)?
+        assert(commands.pop() is .Some(.Quit))
+    }
+}
+
+@target(os: "linux")
+test "closing GUI work cancels and reaps a running subprocess" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("phrasehook-gui-test-")?
+        defer { temp.close()? }
+        let pidfile = temp.join("pid")?
+        let watch = std.sys.pal_watch_linux_open()?
+        defer { std.sys.pal_watch_linux_close(watch.ifd, watch.ep) }
+        // IN_CLOSE_WRITE: wait for the child's readiness file, rather than a timer.
+        assert(std.sys.pal_watch_linux_add_watch(watch.ifd, std.bytes.of_str(temp.path()), 8) >= 0)
+        let queue = std.sync.Channel.new<GuiWork>(16)
+        let results = std.sync.Channel.new<GuiResult>(32)
+        defer { queue.close()
+            queue.release()
+            results.close()
+            results.release() }
+        let command = std.sys.command("/bin/sh")
+        command.args = ["-c", "echo $$$$ > '${pidfile.replace("'", "'\\''")}'; exec /bin/sleep 30"]
+        command.timeout_ns = 10000000000
+        assert(queue.send(GuiWork { command, tag: "cancel-test" }).is_ok())
+        scope {
+            let worker = fork { gui_worker(queue, results) }
+            defer { queue.close()
+                std.tasks.Task.join_ok(move worker) }
+            assert(std.sys.pal_watch_linux_wait(watch.ep, 5000)?)
+            assert(std.sys.Fs.exists(pidfile)?)
+            let pid = std.sys.Fs.read_text(pidfile)?.trim()
+            assert(std.num.parse_u64(pid)? > 0)
+            queue.close()
+            let result = results.recv()?
+            assert(!result.success && result.text == "Cancelled")
+            assert(!std.sys.Fs.exists("/proc/$pid")?)
+        }
+    }
+}
+
+test "settings retain partial JSON and alias text and download the selected model" {
+    provide { std.sys.MemFs } {
+        let source = r#"{"phrases":[{"phrase":"Hi","actions":[{"sound":"chime"},{"url":"https://example.com"}]}]}"#
+        std.sys.write_text("/config.json", source)?
+        let state = GuiState.load("/config.json", "phrasehook", "/models")?
+        let queue = std.sync.Channel.new<GuiWork>(16)
+        let results = std.sync.Channel.new<GuiResult>(32)
+        defer { queue.close()
+            queue.release()
+            results.close()
+            results.release() }
+        let commands = ui.Cmds.new<GuiMessage>()
+        let edits: Vec<GuiMessage> = [
+            .Alias { index: 0, value: "Comp, " },
+            .ActionField { rule: 0, index: 0, field: "volume", value: "0.", json: true },
+            .ActionField { rule: 0, index: 1, field: "url", value: "", json: false },
+            .ActionField { rule: 0, index: 1, field: "headers", value: "{", json: true },
+        ]
+        for message in move edits { gui_update(mut state, move message, mut commands, queue, results)? }
+        gui_update(mut state, .RuleDetails(0), mut commands, queue, results)?
+        gui_update(mut state, .RuleAdvanced(0), mut commands, queue, results)?
+        let expanded = settings_view(state, 1248.0)
+        gui_update(mut state, .RuleDetails(0), mut commands, queue, results)?
+        gui_update(mut state, .RuleAdvanced(0), mut commands, queue, results)?
+        assert(expanded.fields.len() > settings_view(state, 1248.0).fields.len())
+        assert(state.alias_drafts[0] == "Comp, ")
+        assert(state.rules[0].drafts[0].lookup("volume") == .Some("0."))
+        assert(action_kind(state.rules[0].action_values()?[1]) == "webhook")
+        gui_update(mut state, .RemoveAction { rule: 0, index: 0 }, mut commands, queue, results)?
+        assert(state.rules[0].drafts[0].lookup("headers") == .Some("{"))
+        gui_update(mut state, .ActionField { rule: 0, index: 0, field: "url", value: "https://example.com", json: false },
+            mut commands, queue, results)?
+        let saved: Option<()> = try state.save()
+        assert(saved.is_none())
+        assert(std.sys.Fs.read_text("/config.json")? == source)
+        gui_update(mut state, .ActionField { rule: 0, index: 0, field: "headers", value: r#"{"X-Test": "ok"}"#, json: true },
+            mut commands, queue, results)?
+        state.save()?
+        assert(state.rules[0].drafts.is_empty())
+        assert(state.config.names()?[0].may_sound_like == ["Comp"])
+        assert(state.config.phrases[0].action_list()?[0].headers.lookup("X-Test") == .Some("ok"))
+        state.page = "General"
+        gui_update(mut state, .Setting { path: "engine.model", value: "zh-en", string: true }, mut commands, queue, results)?
+        let view = settings_view(state, 1100.0)
+        let found = false
+        for message in view.msgs {
+            if message is .Command { args, .. } && args == ["model", "download", "zh-en"] { found = true }
+        }
+        assert(found)
+    }
+}
+
+@target(os: "linux")
+test "successful GUI commands leave their supervisor running after the launcher exits" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("phrasehook-gui-child-")?
+        defer { temp.close()? }
+        let fifo = temp.join("ready")?
+        let _ = run_command(["mkfifo", fifo.clone()])?
+        let queue = std.sync.Channel.new<GuiWork>(1)
+        defer { queue.close()
+            queue.release() }
+        let command = std.sys.command("/bin/sh")
+        command.args = ["-c", r#"(echo done > "$1") >/dev/null 2>&1 &"#, "sh", fifo.clone()]
+        command.timeout_ns = 5000000000
+        assert(gui_work(GuiWork { command, tag: "output" }, queue)?.success)
+        let reader = argv_command(["cat", fifo])?
+        reader.timeout_ns = 5000000000
+        assert(std.sys.Process.run_status(reader)?.stdout.trim() == "done")
+    }
+}

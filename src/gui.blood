@@ -1,0 +1,481 @@
+namespace phrasehook
+
+pub enum GuiMessage {
+    Noop
+    Page(str)
+    Setting { path: str, value: str, string: bool }
+    Name { index: u64, value: str }
+    Alias { index: u64, value: str }
+    AddName
+    RemoveName(u64)
+    RuleText { index: u64, field: str, value: str }
+    RuleEnabled { index: u64, value: bool }
+    AddRule
+    RemoveRule(u64)
+    ActionField { rule: u64, index: u64, field: str, value: str, json: bool }
+    AddAction { rule: u64, kind: str }
+    RemoveAction { rule: u64, index: u64 }
+    Variables(str)
+    Save
+    Revert
+    Command { args: Vec<str>, tag: str }
+    Poll
+    Collect
+    Manage
+    Advanced
+    RuleDetails(u64)
+    RuleAdvanced(u64)
+    Dismiss
+    HideDevices
+    Close
+    Show
+    Quit
+}
+
+pub struct GuiWork { pub command: std.sys.Command
+    pub tag: str }
+pub struct GuiResult { pub tag: str
+    pub success: bool
+    pub text: str }
+
+priv fn gui_work(work: GuiWork, queue: std.sync.Channel<GuiWork>) -> GuiResult
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(work.command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    })?
+    let result = wait_gui_work(mut child, work, queue) catch {
+        e => { child.abort()
+            fail e },
+    }
+    // A successful service command can leave a supervisor in this process group.
+    // Detach after reaping to clear the Windows job's kill-on-close flag.
+    if result.success { detach_child(move child)? } else { child.abort() }
+    result
+}
+
+priv fn wait_gui_work(mut child: std.sys.IoChild, work: GuiWork, queue: std.sync.Channel<GuiWork>) -> GuiResult
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let output = std.bytes.Bytes.new()
+    loop {
+        if queue.is_closed() { return GuiResult { tag: work.tag.clone(), success: false, text: "Cancelled" } }
+        let chunk = std.bytes.Bytes.new()
+        let count = child.read_stdout_within(mut chunk, 100000000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => 1,
+            e => fail e,
+        }
+        if output.len() + chunk.len() <= 65536 { output.push_bytes(chunk) }
+        if count == 0 {
+            if child.try_wait()? is .Some(status) {
+                return GuiResult { tag: work.tag.clone(), success: status == .Code(0), text: output.to_str() ?? "Invalid command output" }
+            }
+        }
+        if std.sys.Clock.now() - started > work.command.timeout_ns {
+            return GuiResult { tag: work.tag.clone(), success: false, text: "Command timed out" }
+        }
+    }
+}
+
+priv fn gui_worker(queue: std.sync.Channel<GuiWork>, results: std.sync.Channel<GuiResult>) needs { std.sys.Process, std.sys.Clock } {
+    loop {
+        let work = queue.recv() catch { std.sync.ChannelClosed {} => break }
+        let result = gui_work(work, queue) catch {
+            std.sys.IoError { kind, .. } => { let _ = results.try_send(GuiResult { tag: work.tag.clone(), success: false, text: "Could not run phrasehook command: $kind" })
+                continue },
+        }
+        let _ = results.try_send(move result)
+    }
+}
+
+priv fn gui_string(s: GuiState, path: str, fallback: str) -> str {
+    if s.settings.lookup(path) is .Some(raw) { return std.json.decode<str>(raw) ?? fallback }
+    fallback.clone()
+}
+
+priv fn gui_nav(mut v: ui.View<GuiMessage>, s: GuiState, t: GuiTheme) {
+    let choice = v.style(ui.Style {
+        bg: .Some(ink(0x20354a)), hover_bg: .Some(ink(0x273f55)), radius: 8.0,
+    })
+    let plain = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(0x1e232b)), pressed_bg: .Some(ink(0x262d37)), radius: 8.0,
+    })
+    let active = gui_type(mut v, GUI_ACCENT, 14.0, true)
+    let other = gui_type(mut v, 0xbac2d0, 14.0, false)
+    for page in ["General", "Phrases", "Labs"] {
+        let selected = page == s.page
+        v.row("nav-$page", ui.Box {
+            h: .Fixed(42.0), align: .Center, justify: if t.narrow { .Center } else { .Start },
+            pad: ui.Insets.xy(if t.narrow { 3.0 } else { 14.0 }, 0.0),
+            gap: 11.0, style: if selected { choice } else { plain },
+        }) { mut v =>
+            if !t.tiny { gui_icon(mut v, page, if selected { GUI_ACCENT } else { GUI_MUTED }) }
+            v.text("label", page, if selected { active } else { other })
+        }
+        v.on_click(.Page(page.clone()))
+        v.describe_click_label(page)
+    }
+}
+
+priv fn gui_navigation(mut v: ui.View<GuiMessage>, s: GuiState, t: GuiTheme) {
+    let rail = v.style(ui.Style { bg: .Some(ink(0x101318)) })
+    if t.narrow {
+        v.row("tabs", ui.Box { style: rail, gap: 4.0, pad: ui.Insets.xy(10.0, 7.0) }) { mut v =>
+            gui_nav(mut v, s, t)
+        }
+        return
+    }
+    let brand = gui_type(mut v, GUI_INK, 19.0, true)
+    v.col("sidebar", ui.Box { w: .Fixed(t.sidebar), h: .Fill, style: rail, gap: 5.0,
+        pad: ui.Insets.xy(14.0, 25.0) }) { mut v =>
+        v.row("logo", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            gui_logo(mut v)
+            v.text("name", "phrasehook", brand)
+        }
+        v.spacer("nav-gap", .Fill, .Fixed(24.0))
+        gui_nav(mut v, s, t)
+        v.space()
+        if v.height() > 385.0 {
+            gui_divider(mut v, t, "rail-rule")
+            v.col("footer", ui.Box { gap: 9.0, pad: ui.Insets { left: 10.0, top: 13.0 } }) { mut v =>
+                v.row("privacy", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                    gui_icon(mut v, "lock", GUI_MUTED)
+                    v.text("label", "Audio stays local", t.muted)
+                }
+                v.text("version", "v${CommandLine.header().version}", t.muted)
+            }
+        }
+    }
+    v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: t.line })
+}
+
+priv fn gui_header(mut v: ui.View<GuiMessage>, s: GuiState, t: GuiTheme) {
+    v.row("header", ui.Box { max_w: 920.0, gap: 9.0, align: .Center }) { mut v =>
+        v.col("heading", ui.Box { gap: 5.0 }) { mut v =>
+            v.text("title", s.page, t.title)
+            v.describe_heading()
+            if !t.tiny {
+                let name = std.path.file_name_in(std.path.host_flavor(), s.path) ?? s.path.clone()
+                v.text("config", if t.stacked || s.path.len() > 64 { name } else { s.path }, t.muted)
+            }
+        }
+        gui_button(mut v, "revert", "Revert", t.quiet, .Revert)
+        gui_button(mut v, "save", if t.tiny { "Save" } else { "Save changes" }, t.primary, .Save)
+    }
+    if !s.message.is_empty() {
+        let message = gui_type(mut v, if s.message_error { 0xffb0b0 } else { 0x9fe0bb }, 13.0, false)
+        v.row("notice", ui.Box { max_w: 920.0, align: .Center, gap: 10.0,
+            style: t.surface, pad: ui.Insets.xy(12.0, 5.0) }) { mut v =>
+            v.scroll("result", ui.Box { max_h: 88.0 }) { mut v =>
+                v.text("message", s.message, message)
+                v.describe_live_polite()
+            }
+            gui_button(mut v, "dismiss", "Dismiss", t.quiet, .Dismiss)
+        }
+    }
+}
+
+pub fn gui_draw(s: GuiState, mut v: ui.View<GuiMessage>) {
+    let t = gui_theme(mut v)
+    let background = v.style(ui.Style { bg: .Some(ink(0x15181e)) })
+    let root = ui.Box { h: .Fill, style: background }
+    let window = if t.narrow { v.open_col("window", root) } else { v.open_row("window", root) }
+    gui_navigation(mut v, s, t)
+    let top: f32 = if t.narrow { 15.0 } else { 26.0 }
+    v.col("panel", ui.Box { h: .Fill, gap: if t.narrow { 14.0 } else { 21.0 }, align: .Center,
+        pad: ui.Insets { left: t.inset, right: t.inset, top } }) { mut v =>
+        gui_header(mut v, s, t)
+        v.scroll("content-${s.page}", ui.Box { h: .Fill, max_w: 920.0, gap: 15.0,
+            pad: ui.Insets { bottom: 24.0 } }) { mut v =>
+            if s.page == "General" { gui_general(s, t, mut v) }
+            else if s.page == "Phrases" { gui_phrases(s, t, mut v) }
+            else { gui_labs(s, t, mut v) }
+        }
+    }
+    v.end(move window)
+}
+
+priv fn gui_labs(s: GuiState, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    v.col("diagnostics", gui_card(t)) { mut v =>
+        gui_section(mut v, t, "Labs", "Diagnostics")
+        gui_row(mut v, t, "health", "Configuration & models", "Check the saved settings and local model files.") { mut v =>
+            gui_command(mut v, s, "doctor", "Run checks", "Checking…", t.button,
+                ["doctor", "--no-mic-check", "--config", s.path.clone()])
+        }
+        gui_divider(mut v, t, "mic-line")
+        gui_row(mut v, t, "mic", "Microphone test", "Check that the selected input supplies audio.") { mut v =>
+            gui_command(mut v, s, "microphone", "Test microphone", "Testing…", t.button,
+                ["doctor", "--config", s.path.clone()])
+        }
+        gui_divider(mut v, t, "phrases-line")
+        gui_row(mut v, t, "expanded", "Expanded phrases", "See the names and pronunciations the listener uses.") { mut v =>
+            gui_command(mut v, s, "inspect", "Inspect phrases", "Inspecting…", t.button,
+                ["phrases", "--config", s.path.clone()])
+        }
+        if !s.diagnostics.is_empty() {
+            let output = if s.diagnostics_error { gui_type(mut v, 0xffb0b0, 13.0, false) } else { t.muted }
+            v.col("result", ui.Box { style: t.track, pad: ui.Insets.all(14.0) }) { mut v =>
+                v.text("output", s.diagnostics, output)
+                v.describe_live_polite()
+            }
+        }
+    }
+    v.col("variables", gui_card(t)) { mut v =>
+        gui_section(mut v, t, "Phrases", "Template variables")
+        v.text("hint", "Define custom values for phrases and actions as a JSON object.", t.muted)
+        v.field("variables", "Template variables", s.variables, ui.FieldSpec { style: t.field }) {
+            move value => .Variables(move value)
+        }
+    }
+    v.col("file", gui_card(t)) { mut v =>
+        v.text("label", "Configuration file", t.label)
+        v.text("path", s.path, t.muted)
+    }
+}
+
+priv fn GuiState.report(mut s: GuiState, message: str, failed: bool) {
+    s.message = message.trim()
+    s.message_error = failed
+}
+
+// A single timer drains the workers. Only the matching command displays progress.
+// The five-second status probe is intentionally invisible, even during a download.
+priv fn gui_enqueue(mut s: GuiState, move args: Vec<str>, tag: str, mut cmds: ui.Cmds<GuiMessage>,
+    queue: std.sync.Channel<GuiWork>) {
+    if s.pending.contains(tag) { return }
+    let idle = s.pending.is_empty()
+    let command = std.sys.command(s.executable)
+    command.args = move args
+    command.timeout_ns = if tag == "status" { 3000000000 } else { 900000000000 }
+    if queue.try_send(GuiWork { command, tag: tag.clone() }).is_err() {
+        if tag != "status" { s.report("The command queue is full. Try again shortly.", true) }
+        return
+    }
+    let _ = s.pending.insert(tag.clone())
+    if idle { cmds.after(std.time.Duration { ns: 100000000 }, .Collect) }
+}
+
+priv fn gui_result(mut s: GuiState, result: GuiResult, mut cmds: ui.Cmds<GuiMessage>) needs { std.sys.Fs } {
+    let _ = s.pending.remove(result.tag)
+    if result.tag.starts_with("download-") {
+        // The user can change presets while the worker runs. A failed VAD
+        // download can also leave the speech model fully installed.
+        s.installed = installed_models(s.models_root)
+        if !result.success { s.report(result.text, true) }
+        else if result.tag == "download-vad" { s.report("Voice activity detection installed.", false) }
+        else if s.page != "General" || result.tag != "download-${gui_string(s, "engine.model", s.config.engine.model)}" {
+            s.report(if result.tag == "download-zh-en" { "Chinese + English model installed." } else { "English model installed." }, false)
+        } else if s.message_error { s.report("", false) }
+        return
+    }
+    match result.tag {
+        "status" => {
+            s.status = std.json.decode(result.text) ?? Status { ok: false }
+            s.has_status = true
+        },
+        "devices" => {
+            if result.success {
+                s.devices = result.text.trim()
+                if s.devices.is_empty() { s.report("No microphone sources found.", true) }
+            } else { s.report(result.text, true) }
+        },
+        "doctor" | "microphone" | "inspect" => {
+            s.diagnostics = result.text.trim()
+            s.diagnostics_error = !result.success
+        },
+        "pause" | "resume" | "toggle" | "stop" => {
+            if result.success {
+                if result.tag == "stop" { s.status = Status { ok: false } }
+                else { s.status = std.json.decode(result.text) ?? s.status.clone() }
+            } else { s.report(result.text, true) }
+        },
+        _ => {
+            let note = match result.tag {
+                "install" => "Service installed. It will start at login.",
+                "disable" => "Service stopped and startup disabled.",
+                "uninstall" => "Service uninstalled.",
+                "start" => "Service started.",
+                _ => result.text.clone(),
+            }
+            if result.success { s.report(note, false) }
+            else { s.report(result.text, true) }
+            cmds.send(.Poll)
+        },
+    }
+}
+
+priv fn gui_update(mut s: GuiState, move message: GuiMessage, mut cmds: ui.Cmds<GuiMessage>,
+    queue: std.sync.Channel<GuiWork>, results: std.sync.Channel<GuiResult>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let refresh_models = message is .Page(_) || message is .Show || message is .Poll
+    match move message {
+        .Noop => {},
+        .Page(page) => s.page = move page,
+        .Manage => s.manage = !s.manage,
+        .Advanced => s.advanced = !s.advanced,
+        .RuleDetails(i) => s.rules[i].expanded = !s.rules[i].expanded,
+        .RuleAdvanced(i) => s.rules[i].advanced = !s.rules[i].advanced,
+        .Dismiss => s.message = "",
+        .HideDevices => s.devices = "",
+        .Close => { if s.tray { s.visible = false } else { cmds.quit() } },
+        .Show => s.visible = true,
+        .Quit => cmds.quit(),
+        .Setting { path, value, string } => s.settings.insert(move path, if string { std.json.encode(value) } else { value }),
+        .Name { index, value } => s.names[index].name = move value,
+        .Alias { index, value } => {
+            let aliases: Vec<str> = []
+            for item in value.split(",") { if !item.trim().is_empty() { aliases.push(item.trim()) } }
+            s.alias_drafts[index] = move value
+            s.names[index].may_sound_like = move aliases
+        },
+        .AddName => {
+            s.names.push(Name { name: "" })
+            s.alias_drafts.push("")
+        },
+        .RemoveName(index) => {
+            s.names = [s.names[i].clone() for i in 0..s.names.len() if i != index]
+            s.alias_drafts = [s.alias_drafts[i].clone() for i in 0..s.alias_drafts.len() if i != index]
+        },
+        .AddRule => {
+            let row = GuiRule.from(Rule { phrase: .Some(""), enabled: true })
+            row.expanded = true
+            s.rules.push(move row)
+        },
+        .RemoveRule(index) => s.rules = [s.rules[i].clone() for i in 0..s.rules.len() if i != index],
+        .RuleText { index, field, value } => match field {
+            "phrase" => s.rules[index].phrase = move value,
+            "phrases" => s.rules[index].phrases = move value,
+            "aliases" => s.rules[index].aliases = move value,
+            _ => {
+                s.rules[index].drafts.clear()
+                s.rules[index].actions = move value
+            },
+        },
+        .RuleEnabled { index, value } => s.rules[index].enabled = value,
+        .ActionField { rule, index, field, value, json } => {
+            let items = s.rules[rule].action_values()?
+            let item = if items[index].is_str() {
+                std.json.Value.parse("{\"command\":${items[index].encode()}}") ?? .Null
+            } else { items[index].clone() }
+            let replacement: std.json.Value = if json {
+                while s.rules[rule].drafts.len() <= index { s.rules[rule].drafts.push(Map.new()) }
+                s.rules[rule].drafts[index].insert(field.clone(), value.clone())
+                std.json.Value.parse(value) catch { std.json.Bad { .. } => return }
+            } else { .Str(value.clone()) }
+            let remove = replacement.is_null() && (field == "payload" || field == "timeout")
+            items[index] = replace_config_value(item, [field], replacement, remove)?
+            s.rules[rule].actions = std.json.encode(items)
+        },
+        .AddAction { rule, kind } => {
+            let items = s.rules[rule].action_values()?
+            let value = match kind {
+                "notify" => r#"{"type":"notify","body":"Heard {{phrase}}"}"#,
+                "sound" => r#"{"type":"sound","sound":"chime"}"#,
+                "webhook" => r#"{"type":"webhook","url":"https://example.com/hook"}"#,
+                _ => r#"{"type":"command","command":"echo {{phrase|shell}}"}"#,
+            }
+            items.push(std.json.Value.parse(value) ?? .Null)
+            s.rules[rule].actions = std.json.encode(items)
+        },
+        .RemoveAction { rule, index } => {
+            let items = s.rules[rule].action_values()?
+            let remaining: Vec<std.json.Value> = [items[i].clone() for i in 0..items.len() if i != index]
+            s.rules[rule].actions = std.json.encode(remaining)
+            let drafts = s.rules[rule].drafts
+            s.rules[rule].drafts = [drafts[i].clone() for i in 0..drafts.len() if i != index]
+        },
+        .Variables(value) => s.variables = move value,
+        .Save => s.save()?,
+        .Revert => {
+            let fresh = GuiState.load(s.path, s.executable, s.models_root)?
+            fresh.page = s.page.clone()
+            fresh.pending = s.pending.clone()
+            fresh.manage = s.manage
+            fresh.advanced = s.advanced
+            fresh.diagnostics = s.diagnostics.clone()
+            fresh.diagnostics_error = s.diagnostics_error
+            fresh.status = s.status.clone()
+            fresh.has_status = s.has_status
+            fresh.devices = s.devices.clone()
+            fresh.tray = s.tray
+            fresh.visible = s.visible
+            s = move fresh
+        },
+        .Command { args, tag } => gui_enqueue(mut s, move args, tag, mut cmds, queue),
+        .Poll => gui_enqueue(mut s, ["status"], "status", mut cmds, queue),
+        .Collect => {
+            loop {
+                let .Ok(result) = results.try_recv() else { break }
+                gui_result(mut s, result, mut cmds)
+            }
+            if !s.pending.is_empty() { cmds.after(std.time.Duration { ns: 100000000 }, .Collect) }
+        },
+    }
+    if refresh_models && s.visible && s.page == "General" { s.installed = installed_models(s.models_root) }
+}
+
+pub fn run_gui(path: str) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { initialize_config(path, if std.text.lower(path).ends_with(".json") { "json" } else { "toml" }, false)? }
+    let state = GuiState.load(path, daemon_executable()?, models_dir())?
+    let queue = std.sync.Channel.new<GuiWork>(16)
+    let results = std.sync.Channel.new<GuiResult>(32)
+    defer { queue.close()
+        queue.release()
+        results.close()
+        results.release() }
+    scope {
+        let worker1 = fork { gui_worker(queue, results) }
+        let worker2 = fork { gui_worker(queue, results) }
+        defer { queue.close()
+            std.tasks.Task.join_ok(move worker1)
+            std.tasks.Task.join_ok(move worker2) }
+        let tray = Tray.open()
+        defer { tray.close() }
+        state.tray = tray.available()
+        let runner = ui.app.Runner.open<u64, GuiMessage>()
+        defer { runner.close() }
+        runner.set_idle_wait_ms(50)
+        runner.set_quit_policy(.Explicit)
+        while runner.next(mut state, { state, mut shell =>
+            shell.window_with(0, "Phrasehook", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1100.0, h: 800.0 }, visible: state.visible },
+                capacity: 2048,
+            })
+            shell.on_close(.Close)
+            shell.on_quit(.Quit)
+            // A one-shot at the start of the monotonic clock is due on the first turn.
+            shell.at("initial-status", 0u64, .Poll)
+            shell.every("status-poll", std.time.Duration { ns: 5000000000 }, .Poll)
+        }, { _, state, mut view => gui_draw(state, mut view) }, { mut state, move message, mut commands =>
+            gui_update(mut state, move message, mut commands, queue, results) catch {
+                Error { message } => state.report(message, true),
+                std.sys.IoError { kind, path: file } => state.report("I/O error ($kind): $file", true),
+                std.Malformed { at } => state.report("Invalid text at byte $at", true),
+            }
+        }) {
+            if runner.has_open_error(0) {
+                fail Error { message: "Could not open the Phrasehook settings window. Check your display and graphics driver." }
+            }
+            for event in tray.poll() {
+                let message: GuiMessage = match event {
+                    "open" => .Show,
+                    "toggle" => .Command { args: ["toggle"], tag: "toggle" },
+                    "quit" => .Quit,
+                    _ => continue,
+                }
+                let _ = runner.send(mut state, 0, move message) { mut state, move message, mut commands =>
+                    gui_update(mut state, move message, mut commands, queue, results) catch {
+                        Error { message } => state.report(message, true),
+                        std.sys.IoError { kind, path: file } => state.report("Tray I/O error ($kind): $file", true),
+                        std.Malformed { at } => state.report("Invalid text at byte $at", true),
+                    }
+                }
+            }
+            let available = tray.available()
+            if state.tray && !available { state.visible = true }
+            state.tray = available
+        }
+        0
+    }
+}

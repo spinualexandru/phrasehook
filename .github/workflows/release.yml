@@ -1,4 +1,4 @@
-# Publishes the version in Cargo.toml as the GitHub release v<version>, tagging the commit it runs
+# Publishes the version in package.blood as the GitHub release v<version>, tagging the commit it runs
 # on, with a tarball and an AppImage for each of x86_64 and aarch64 Linux, and a zip for each of
 # x86_64 and aarch64 Windows. Run it by hand from the Actions tab, after bumping the version (and
 # adding its <release> entry to the AppStream metainfo in packaging/appimage/).
@@ -30,14 +30,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          version=$(gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/Cargo.toml?ref=$GITHUB_SHA" |
-            sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)
+          version=$(gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/package.blood?ref=$GITHUB_SHA" |
+            sed -n 's/^[[:space:]]*version: "\(.*\)"$/\1/p' | head -n 1)
           if [ -z "$version" ]; then
-            echo "::error::No version in Cargo.toml"
+            echo "::error::No version in package.blood"
             exit 1
           fi
           if gh api "repos/$GH_REPO/git/ref/tags/v$version" >/dev/null 2>&1; then
-            echo "::error::v$version is already tagged; bump the version in Cargo.toml first"
+            echo "::error::v$version is already tagged; bump the version in package.blood first"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"

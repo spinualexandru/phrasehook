@@ -1,0 +1,86 @@
+/// Keyword context graph, matching sherpa-onnx's strict context scoring.
+/// Algorithm adapted from sherpa-onnx, Copyright 2023 Xiaomi Corporation,
+/// licensed under Apache-2.0.
+namespace phrasehook
+
+// Adapted from sherpa-onnx's context graph (Apache-2.0).
+// Copyright (c) 2023 Xiaomi Corporation. See THIRD_PARTY.md.
+
+priv struct ContextNode {
+    pub next: Map<i64, u64> = Map.new()
+    pub fail_link: u64 = 0
+    pub output: Option<u64> = .None
+    pub keyword: Option<u64> = .None
+    pub level: u64 = 0
+    pub token_score: f32 = 0.0
+    pub score: f32 = 0.0
+    pub output_score: f32 = 0.0
+}
+
+pub struct ContextGraph {
+    priv nodes: Vec<ContextNode> = [ContextNode {}]
+}
+
+pub fn ContextGraph.new(keywords: Vec<Keyword>, phrases: Phrases) -> ContextGraph {
+    let g = ContextGraph {}
+    for ki in 0..keywords.len() {
+        let kw = keywords[ki]
+        let boost = phrases.variants[kw.variant].boost.to_f32()
+        let node: u64 = 0
+        for j in 0..kw.ids.len() {
+            let token = kw.ids[j]
+            let child = if g.nodes[node].next.lookup(token) is .Some(found) { found }
+                else {
+                    let id = g.nodes.len()
+                    g.nodes.push(ContextNode { level: j + 1 })
+                    g.nodes[node].next.insert(token, id)
+                    id
+                }
+            let score = g.nodes[node].score
+            g.nodes[child].token_score = std.num.max(g.nodes[child].token_score, boost)
+            g.nodes[child].score = score + g.nodes[child].token_score
+            if j + 1 == kw.ids.len() { g.nodes[child].keyword = .Some(ki) }
+            if g.nodes[child].keyword.is_some() { g.nodes[child].output_score = g.nodes[child].score }
+            node = child
+        }
+    }
+    let queue: Vec<u64> = []
+    g.nodes[0].next.for_each { _, child => queue.push(child) }
+    let at: u64 = 0
+    while at < queue.len() {
+        let current = queue[at]
+        at += 1
+        let keys = g.nodes[current].next.keys_view().to_vec()
+        for token in keys {
+            let .Some(child) = g.nodes[current].next.lookup(token) else { continue }
+            let f = g.nodes[current].fail_link
+            while f != 0 && !g.nodes[f].next.contains(token) { f = g.nodes[f].fail_link }
+            if g.nodes[f].next.lookup(token) is .Some(found) { f = found }
+            g.nodes[child].fail_link = f
+            let output: Option<u64> = if g.nodes[f].keyword.is_some() { .Some(f) } else { g.nodes[f].output }
+            g.nodes[child].output = output
+            if output is .Some(found) { g.nodes[child].output_score += g.nodes[found].output_score }
+            queue.push(child)
+        }
+    }
+    g
+}
+
+pub fn ContextGraph.step(g: ContextGraph, state: u64, token: i64) -> (u64, f32) {
+    if g.nodes[state].next.lookup(token) is .Some(next) {
+        return (next, g.nodes[next].token_score + g.nodes[next].output_score)
+    }
+    let next = g.nodes[state].fail_link
+    while next != 0 && !g.nodes[next].next.contains(token) { next = g.nodes[next].fail_link }
+    if g.nodes[next].next.lookup(token) is .Some(found) { next = found }
+    (next, g.nodes[next].score - g.nodes[state].score + g.nodes[next].output_score)
+}
+
+pub fn ContextGraph.matched(g: ContextGraph, state: u64) -> Option<(u64, u64)> {
+    let node = if g.nodes[state].keyword.is_some() { state } else {
+        let .Some(out) = g.nodes[state].output else { return .None }
+        out
+    }
+    let .Some(keyword) = g.nodes[node].keyword else { return .None }
+    .Some((keyword, g.nodes[node].level))
+}

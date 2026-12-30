@@ -1,0 +1,452 @@
+namespace phrasehook
+
+pub struct EditValue {
+    pub path: str
+    pub value: std.json.Value = .Null
+    pub remove: bool = false
+    pub append: bool = false
+}
+
+/// JSON configuration path replacement; paths are application-owned field names/indices.
+pub fn replace_config_value(value: std.json.Value, parts: [str], replacement: std.json.Value, remove: bool) -> std.json.Value fails { Error } {
+    if parts.is_empty() { return replacement.clone() }
+    match value {
+        .Object { keys, values } => {
+            let names = std.buf.new<str>()
+            let items = std.buf.new<std.json.Value>()
+            let found = false
+            for i in 0..keys.len() {
+                if keys[i] == parts[0] {
+                    found = true
+                    if parts.len() == 1 && remove { continue }
+                    names.push(keys[i].clone())
+                    items.push(replace_config_value(values[i], parts[1..parts.len()], replacement, remove)?)
+                } else {
+                    names.push(keys[i].clone())
+                    items.push(values[i].clone())
+                }
+            }
+            if !found && !remove {
+                names.push(parts[0].clone())
+                items.push(replace_config_value(.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+                    parts[1..parts.len()], replacement, remove)?)
+            }
+            .Object { keys: move names, values: move items }
+        },
+        .List(items) => {
+            let index = std.num.parse_u64(parts[0]) catch { _ => fail Error { message: "Invalid configuration index" } }
+            if index >= items.len() { fail Error { message: "Configuration index out of bounds" } }
+            let copy = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                if i == index {
+                    if parts.len() != 1 || !remove {
+                        copy.push(replace_config_value(items[i], parts[1..parts.len()], replacement, remove)?)
+                    }
+                } else { copy.push(items[i].clone()) }
+            }
+            .List(move copy)
+        },
+        _ => fail Error { message: "Invalid configuration path" },
+    }
+}
+
+pub fn toml_value(value: std.json.Value) -> str fails { Error } {
+    match value {
+        .Null => fail Error { message: "TOML has no null value; remove this field instead" },
+        .Str(text) => toml.format_toml_string(text),
+        .List(items) => {
+            let values: Vec<str> = []
+            for item in items.view_of() { values.push(toml_value(item)?) }
+            "[${std.text.join(values, ", ")}]"
+        },
+        .Object { keys, values } => {
+            let entries: Vec<str> = []
+            for i in 0..keys.len() {
+                if !values[i].is_null() { entries.push("${toml.format_toml_string(keys[i])} = ${toml_value(values[i])?}") }
+            }
+            "{ ${std.text.join(entries, ", ")} }"
+        },
+        _ => value.encode(),
+    }
+}
+
+/// Apply changes without reserializing untouched TOML comments or layout.
+pub fn edit_config(text: str, json: bool, edits: Vec<EditValue>) -> str fails { Error } {
+    if json {
+        let value = std.json.Value.parse(text) catch { _ => fail Error { message: "Invalid JSON" } }
+        for edit in edits {
+            let parts = toml.parse_path(edit.path) catch { _ => fail Error { message: "Invalid edit path" } }
+            let replacement = edit.value.clone()
+            if edit.append {
+                let old = value.clone()
+                for part in parts {
+                    if old is .List(items) {
+                        let index = std.num.parse_u64(part) catch { _ => fail Error { message: "Invalid array index" } }
+                        if index >= items.len() { fail Error { message: "Invalid array index" } }
+                        old = items[index].clone()
+                    } else { old = old.get(part) ?? .Null }
+                }
+                if old is .List(items) {
+                    let all = items.clone()
+                    all.push(edit.value.clone())
+                    replacement = .List(move all)
+                } else if old.is_null() {
+                    let all: Vec<std.json.Value> = [edit.value.clone()]
+                    replacement = .List(move all.items)
+                } else { fail Error { message: "Cannot append to non-array" } }
+            }
+            value = replace_config_value(value, parts, replacement, edit.remove)?
+        }
+        return std.json.format_pretty(value.encode()) catch { _ => fail Error { message: "Cannot format JSON" } }
+    }
+    let result = text.clone()
+    for edit in edits {
+        if edit.append {
+            result = append_toml_element(result, edit.path, edit.value)?
+            continue
+        }
+        if edit.remove || edit.value.is_null() {
+            result = toml.delete_path_with(result, edit.path, true, .V1_0) catch {
+                e => fail Error { message: "Cannot update TOML: $e" }
+            }
+        } else {
+            let raw = toml_value(edit.value)?
+            result = toml.set_value_with(result, edit.path, raw, .V1_0) catch {
+                _ => {
+                    let removed = toml.delete_path_with(result, edit.path, true, .V1_0) catch {
+                        e => fail Error { message: "Cannot update TOML: $e" }
+                    }
+                    toml.set_value_with(removed, edit.path, raw, .V1_0) catch {
+                        e => fail Error { message: "Cannot update TOML: $e" }
+                    }
+                },
+            }
+        }
+    }
+    result
+}
+
+/// Only changed leaves are written, preserving shorthand and comments in untouched actions.
+pub fn config_diff(path: str, before: std.json.Value, after: std.json.Value, mut edits: Vec<EditValue>) {
+    if before == after { return }
+    if before is .Object { keys: old_keys, values: old_values } {
+        if after is .Object { keys, values } {
+            for i in 0..old_keys.len() {
+                if after.get_view(old_keys[i]).is_none() {
+                    edits.push(EditValue { path: "$path.${toml.format_toml_string(old_keys[i])}", remove: true })
+                }
+            }
+            for i in 0..keys.len() {
+                let child = "$path.${toml.format_toml_string(keys[i])}"
+                if before.get_view(keys[i]) is .Some(old) {
+                    config_diff(child, old, values[i], mut edits)
+                } else {
+                    edits.push(EditValue { path: child, value: values[i].clone() })
+                }
+            }
+            return
+        }
+    }
+    if before is .List(old) {
+        if after is .List(items) {
+            if old.len() == items.len() {
+                for i in 0..items.len() { config_diff("$path[$i]", old[i], items[i], mut edits) }
+                return
+            }
+            if items.len() > old.len() {
+                let prefix = true
+                for i in 0..old.len() { if old[i] != items[i] { prefix = false } }
+                if prefix {
+                    for i in old.len()..items.len() {
+                        edits.push(EditValue { path: path.clone(), value: items[i].clone(), append: true })
+                    }
+                    return
+                }
+            } else {
+                // Deletions preserve the exact surviving entries, including their trivia.
+                let removed: Vec<u64> = []
+                let next: u64 = 0
+                for i in 0..old.len() {
+                    if next < items.len() && old[i] == items[next] { next += 1 }
+                    else { removed.push(i) }
+                }
+                if next == items.len() {
+                    let at = removed.len()
+                    while at > 0 {
+                        at -= 1
+                        edits.push(EditValue { path: "$path[${removed[at]}]", remove: true })
+                    }
+                    return
+                }
+            }
+        }
+    }
+    edits.push(EditValue { path: path.clone(), value: after.clone() })
+}
+
+priv fn cst_array(value: toml.CstValue, parts: [str]) -> Option<toml.CstArray> {
+    if parts.is_empty() {
+        if value is .Array(array) { return .Some(array.clone()) }
+        return .None
+    }
+    if value is .Array(array) {
+        let index = std.num.parse_u64(parts[0]) ?? std.u64.MAX
+        if index < array.items.len() { return cst_array(array.items[index].value, parts[1..parts.len()]) }
+    } else if value is .InlineTable(table) {
+        for entry in table.entries {
+            if entry.keys.len() > parts.len() { continue }
+            let matched = true
+            for i in 0..entry.keys.len() { if entry.keys[i].name != parts[i] { matched = false } }
+            if matched { return cst_array(entry.value, parts[entry.keys.len()..parts.len()]) }
+        }
+    }
+    .None
+}
+
+priv fn append_inline_array(text: str, array: toml.CstArray, value: std.json.Value, eol: str) -> str fails { Error } {
+    let at = array.span.end - 1
+    let prefix = text[0..at].clone()
+    if !array.items.is_empty() {
+        let last = array.items[array.items.len() - 1]
+        if last.comma_span.is_none() {
+            prefix = "${text[0..last.value_span.end]},${text[last.value_span.end..at]}"
+        }
+    }
+    "$prefix$eol${toml_value(value)?}$eol${text[at..text.len()]}"
+}
+
+priv fn append_toml_element(text: str, path: str, value: std.json.Value) -> str fails { Error } {
+    let doc = toml.parse_cst_bytes_with(text, .V1_0) catch { _ => fail Error { message: "Invalid TOML" } }
+    let parts = toml.parse_path(path) catch { _ => fail Error { message: "Invalid edit path" } }
+    let eol = if doc.crlf { "\r\n" } else { "\n" }
+    let aot = false
+    let insertion: u64 = 0
+    let header = ""
+    for section in doc.sections {
+        let address: Vec<str> = []
+        let keys: Vec<str> = []
+        for component in section.addr {
+            address.push(component.key.clone())
+            keys.push(toml.format_toml_string(component.key))
+            if component.aot_index is .Some(i) { address.push("$i") }
+        }
+        let matched = true
+        for i in 0..std.num.min(parts.len(), address.len()) { if parts[i] != address[i] { matched = false } }
+        if !matched { continue }
+        if address.len() > parts.len() {
+            if section.kind == .ArrayTable && address.len() == parts.len() + 1 {
+                aot = true
+                header = std.text.join(keys, ".")
+            }
+            insertion = section.end_offset
+            continue
+        }
+        let rest = parts.view_of()[address.len()..parts.len()]
+        for item in section.items {
+            if item is .Entry(entry) {
+                if entry.keys.len() > rest.len() { continue }
+                let equal = true
+                for i in 0..entry.keys.len() { if entry.keys[i].name != rest[i] { equal = false } }
+                if equal {
+                    if cst_array(entry.value, rest[entry.keys.len()..rest.len()]) is .Some(array) {
+                        return append_inline_array(text, array, value, eol)?
+                    }
+                }
+            }
+        }
+    }
+    if aot {
+        let block = "$eol[[$header]]$eol"
+        if value is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if !values[i].is_null() { block.push("${toml.format_toml_string(keys[i])} = ${toml_value(values[i])?}$eol") }
+            }
+        } else { fail Error { message: "Array-of-table entries must be objects" } }
+        return "${text[0..insertion]}$block${text[insertion..text.len()]}"
+    }
+    // Absent arrays (default empty in the typed config) are created as inline arrays.
+    let values: Vec<std.json.Value> = [value.clone()]
+    edit_config(text, false, [EditValue { path: path.clone(), value: .List(move values.items) }])?
+}
+
+pub struct GuiRule {
+    pub origin: Option<u64> = .None
+    pub original: Rule
+    pub phrase: str
+    pub phrases: str
+    pub aliases: str
+    pub actions: str
+    // Keep exactly what is being typed, including incomplete JSON like "0.".
+    pub drafts: Vec<Map<str, str>> = []
+    pub expanded: bool = false
+    pub advanced: bool = false
+    pub enabled: bool
+}
+
+pub fn GuiRule.from(rule: Rule) -> GuiRule {
+    GuiRule { original: rule.clone(), phrase: (rule.phrase ?? "").clone(), phrases: std.json.encode(rule.phrases),
+        aliases: std.json.encode(rule.may_sound_like), actions: rule.actions.encode(), enabled: rule.enabled,
+        advanced: rule.phrase.is_none() && !rule.phrases.is_empty() }
+}
+
+pub fn GuiRule.rule(row: GuiRule) -> Rule fails { Error } {
+    for draft in row.drafts {
+        draft.for_each { field, raw =>
+            let _ = std.json.Value.parse(raw) catch { _ => fail Error { message: "Invalid JSON for $field" } }
+        }
+    }
+    let rule = row.original.clone()
+    rule.phrase = if row.phrase.is_empty() { .None } else { .Some(row.phrase.clone()) }
+    rule.phrases = std.json.decode(row.phrases) catch { _ => fail Error { message: "Additional phrases must be a JSON string array" } }
+    rule.may_sound_like = std.json.decode(row.aliases) catch { _ => fail Error { message: "Phonetic aliases must be a JSON string array" } }
+    rule.actions = std.json.Value.parse(row.actions) catch { _ => fail Error { message: "Actions must be valid JSON" } }
+    rule.enabled = row.enabled
+    rule
+}
+
+pub fn GuiRule.action_values(row: GuiRule) -> Vec<std.json.Value> fails { Error } {
+    let value = std.json.Value.parse(row.actions) catch { _ => fail Error { message: "Invalid actions JSON" } }
+    if value is .List(items) { items.view_of().to_vec() } else { [value.clone()] }
+}
+pub struct GuiState {
+    pub path: str
+    pub original: str
+    pub config: Config
+    pub json: bool
+    pub page: str = "Phrases"
+    pub names: Vec<Name>
+    pub alias_drafts: Vec<str>
+    pub rules: Vec<GuiRule>
+    pub variables: str
+    pub settings: Map<str, str> = Map.new()
+    pub message: str = ""
+    pub status: Status = Status { ok: false }
+    pub has_status: bool = false
+    pub devices: str = ""
+    pub models_root: str
+    pub installed: std.Set<str>
+    pub pending: std.Set<str> = std.Set.new()
+    pub message_error: bool = false
+    pub diagnostics: str = ""
+    pub diagnostics_error: bool = false
+    pub manage: bool = false
+    pub advanced: bool = false
+    pub visible: bool = true
+    pub tray: bool = false
+    pub executable: str
+}
+
+pub fn GuiState.load(path: str, executable: str, models_root: str) -> GuiState
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let original = std.sys.Fs.read_text(path)?
+    let json = std.text.lower(path).ends_with(".json") || original.trim().starts_with("{")
+    let config = parse_config(original, json)?
+    let names = config.names()?
+    let alias_drafts: Vec<str> = [std.text.join(n.may_sound_like, ", ") for n in names]
+    let rules: Vec<GuiRule> = []
+    for i in 0..config.phrases.len() {
+        let row = GuiRule.from(config.phrases[i])
+        row.origin = .Some(i)
+        rules.push(move row)
+    }
+    let variables = std.json.encode(config.vars)
+    GuiState { path: path.clone(), original, config, json, names, alias_drafts, rules, variables, executable: executable.clone(),
+        models_root: models_root.clone(), installed: installed_models(models_root) }
+}
+
+pub fn GuiState.document(s: GuiState) -> str fails { Error } {
+    let edits: Vec<EditValue> = []
+    s.settings.for_each { path, raw =>
+        let value = std.json.Value.parse(raw) catch { _ => fail Error { message: "Invalid value for $path" } }
+        if path == "engine.model" && (value.as_str() ?? "").trim().is_empty() {
+            fail Error { message: "Enter a local model directory or choose a built-in model." }
+        }
+        let remove = path == "feedback.sound" && value.is_null()
+        edits.push(EditValue { path: path.clone(), value, remove })
+    }
+    let old_names = s.config.names()?
+    if s.names != old_names {
+        let names: Vec<std.json.Value> = []
+        for name in s.names {
+            let value = std.json.Value.parse(std.json.encode(name)) catch { _ => fail Error { message: "Invalid name" } }
+            // Keep unchanged string shorthands as strings, including after a deletion.
+            for i in 0..old_names.len() {
+                if old_names[i] == name { value = s.config.agent.names[i].clone()
+                    break }
+            }
+            names.push(move value)
+        }
+        let source = if s.json { s.original.clone() } else {
+            let parsed = toml.parse(s.original) catch { _ => fail Error { message: "Invalid TOML" } }
+            toml.encode_json(parsed, false)
+        }
+        let document = std.json.Value.parse(source) catch { _ => fail Error { message: "Invalid configuration" } }
+        let agent = document.get("agent") ?? .Null
+        if names.is_empty() {
+            // Deleting the last [[agent.names]] section would restore the default name.
+            edits.push(EditValue { path: "agent.names", value: .List(move names.items) })
+        } else {
+            config_diff("agent.names", agent.get("names") ?? .Null, .List(move names.items), mut edits)
+        }
+    }
+    let vars: Map<str, std.json.Value> = std.json.decode(s.variables) catch { _ => fail Error { message: "Variables must be a JSON object" } }
+    if vars != s.config.vars {
+        config_diff("vars", std.json.Value.parse(std.json.encode(s.config.vars)) ?? .Null,
+            std.json.Value.parse(std.json.encode(vars)) ?? .Null, mut edits)
+    }
+    let kept: std.Set<u64> = std.Set.new()
+    let added: Vec<Rule> = []
+    for row in s.rules {
+        let rule = row.rule()?
+        if row.origin is .Some(i) {
+            let _ = kept.insert(i)
+            config_diff("phrases[$i]", std.json.Value.parse(std.json.encode(s.config.phrases[i])) ?? .Null,
+                std.json.Value.parse(std.json.encode(rule)) ?? .Null, mut edits)
+        } else { added.push(move rule) }
+    }
+    let i = s.config.phrases.len()
+    while i > 0 {
+        i -= 1
+        if !kept.contains(i) { edits.push(EditValue { path: "phrases[$i]", remove: true }) }
+    }
+    let text = edit_config(s.original, s.json, edits)?
+    for rule in added {
+        let value = std.json.Value.parse(std.json.encode(rule)) ?? .Null
+        if s.json {
+            let document = std.json.Value.parse(text) ?? .Null
+            let list = document.get("phrases") ?? .List(std.buf.new<std.json.Value>())
+            if list is .List(items) {
+                let all = items.clone()
+                all.push(move value)
+                text = edit_config(text, true, [EditValue { path: "phrases", value: .List(move all) }])?
+            }
+        } else { text = append_toml_rule(text, value)? }
+    }
+    parse_config(text, s.json)?
+    text
+}
+
+pub fn GuiState.save(mut s: GuiState) needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let text = s.document()?
+    // Resolve the link before replacing its target. Fs.write preserves existing permissions.
+    let target = std.sys.Fs.resolve(s.path)?
+    if std.sys.Fs.read_text(target)? != s.original {
+        fail Error { message: "The config changed on disk. Revert to load it before saving." }
+    }
+    std.sys.write_text(target, text)?
+    s.original = text
+    s.config = parse_config(s.original, s.json)?
+    for i in 0..s.rules.len() {
+        s.rules[i].drafts.clear()
+        s.rules[i].origin = .Some(i)
+        s.rules[i].original = s.config.phrases[i].clone()
+    }
+    s.alias_drafts = [std.text.join(n.may_sound_like, ", ") for n in s.names]
+    s.settings.clear()
+    s.message_error = false
+    s.message = "Changes saved."
+}
+
+priv fn append_toml_rule(text: str, rule: std.json.Value) -> str fails { Error } {
+    append_toml_element(text, "phrases", rule)?
+}

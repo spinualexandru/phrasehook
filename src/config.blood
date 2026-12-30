@@ -1,0 +1,348 @@
+namespace phrasehook
+
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct EngineConfig {
+    pub model: str = "gigaspeech-en"
+    pub precision: str = "int8"
+    pub num_threads: u64 = 1
+    pub max_active_paths: u64 = 4
+    pub keywords_score: f64 = 1.5
+    pub keywords_threshold: f64 = 0.25
+    pub num_trailing_blanks: u64 = 1
+    pub provider: str = "cpu"
+    pub cooldown: f64 = 2.0
+    pub global_cooldown: f64 = 0.5
+}
+
+@derive(std.Json, Eq, Copy)
+@std.Json(deny_unknown_fields)
+pub struct VadConfig {
+    pub enabled: bool = true
+    pub threshold: f64 = 0.45
+    pub min_silence_duration: f64 = 0.25
+    pub min_speech_duration: f64 = 0.1
+    pub pre_roll_ms: u64 = 400
+    pub hangover_ms: u64 = 800
+    pub num_threads: u64 = 1
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct AudioConfig {
+    pub backend: str = "auto"
+    pub device: str = "default"
+    pub sample_rate: u32 = 16000
+    pub chunk_ms: u32 = 64
+    pub reconnect_delay: f64 = 1.0
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct FeedbackConfig {
+    pub sound: Option<str> = .None
+    pub notify: bool = false
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Name {
+    pub name: str
+    pub may_sound_like: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Agent {
+    pub names: Vec<std.json.Value> = [.Str("Computer")]
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Rule {
+    pub id: Option<str> = .None
+    pub phrase: Option<str> = .None
+    pub phrases: Vec<str> = []
+    pub may_sound_like: Vec<str> = []
+    pub actions: std.json.Value = std.json.Value.List { items: std.buf.new<std.json.Value>() }
+    pub boost: Option<f64> = .None
+    pub threshold: Option<f64> = .None
+    pub cooldown: Option<f64> = .None
+    pub enabled: bool = true
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Config {
+    pub engine: EngineConfig = EngineConfig {}
+    pub vad: VadConfig = VadConfig {}
+    pub audio: AudioConfig = AudioConfig {}
+    pub feedback: FeedbackConfig = FeedbackConfig {}
+    pub agent: Agent = Agent {}
+    pub phrases: Vec<Rule> = []
+    pub vars: Map<str, std.json.Value> = Map.new()
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Action {
+    @std.Json(rename: "type")
+    pub kind: str = ""
+    pub command: Option<str> = .None
+    pub args: Option<Vec<str>> = .None
+    pub shell: Option<bool> = .None
+    pub cwd: Option<str> = .None
+    pub env: Map<str, str> = Map.new()
+    pub timeout: Option<f64> = .None
+    pub background: bool = true
+    pub title: str = "phrasehook"
+    pub body: str = "Detected: {{phrase}}"
+    pub urgency: str = "normal"
+    pub icon: Option<str> = .None
+    pub sound: str = "chime"
+    pub volume: f64 = 0.6
+    pub url: Option<str> = .None
+    pub method: str = "POST"
+    pub headers: Map<str, str> = Map.new()
+    pub payload: std.json.Value = .Null
+}
+
+pub fn parse_config(text: str, json: bool) -> Config fails { Error } {
+    let encoded = if json { text.clone() } else {
+        let value = toml.parse(text) catch { e => fail Error { message: "Invalid TOML: $e" } }
+        toml.encode_json(value, false)
+    }
+    let cfg: Config = std.json.decode(encoded) catch {
+        e => fail Error { message: "Invalid configuration: ${e.format()}" }
+    }
+    cfg.validate()?
+    cfg
+}
+
+pub fn Rule.templates(r: Rule) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.phrase is .Some(p) { if !p.is_empty() { out.push(p.clone()) } }
+    for p in r.phrases { out.push(p.clone()) }
+    out
+}
+
+pub fn Config.names(c: Config) -> Vec<Name> fails { Error } {
+    let out: Vec<Name> = []
+    for value in c.agent.names {
+        if value.as_str() is .Some(name) { out.push(Name { name }) }
+        else {
+            let name: Name = std.json.decode(value.encode()) catch {
+                e => fail Error { message: "Invalid agent name: ${e.format()}" }
+            }
+            out.push(move name)
+        }
+    }
+    out
+}
+
+/// Infer shorthand using the same precedence in the editor and the daemon.
+/// An empty string still identifies a field while the user is editing it.
+pub fn action_kind(value: std.json.Value) -> str {
+    if value.get_view("type") is .Some(field) {
+        if field.as_str() is .Some(kind) && !kind.is_empty() { return kind }
+    }
+    for (field, kind) in [("command", "command"), ("args", "command"), ("url", "webhook"),
+            ("sound", "sound"), ("title", "notify"), ("body", "notify")] {
+        if value.get_view(field) is .Some(v) && !v.is_null() { return kind.clone() }
+    }
+    "command"
+}
+
+pub fn parse_action(value: std.json.Value) -> Action fails { Error } {
+    if value.as_str() is .Some(command) {
+        if command.is_empty() { fail Error { message: "Command action requires command or args" } }
+        return Action { kind: "command", command: .Some(command), shell: .Some(true) }
+    }
+    let a: Action = std.json.decode(value.encode()) catch {
+        e => fail Error { message: "Invalid action: ${e.format()}" }
+    }
+    if a.kind.is_empty() { a.kind = action_kind(value) }
+    if a.command is .Some(s) { if s.is_empty() { a.command = .None } }
+    if a.args is .Some(xs) { if xs.is_empty() { a.args = .None } }
+    if a.timeout is .Some(t) {
+        if !t.is_finite() || t <= 0.0 { fail Error { message: "Action timeout must be greater than zero" } }
+    }
+    config_range("action.volume", a.volume, 0.0, 1.0)?
+    if !a.payload.is_null() && !a.payload.is_object() && !a.payload.is_str() {
+        fail Error { message: "Webhook payload must be an object or a string" }
+    }
+    if a.urgency != "low" && a.urgency != "normal" && a.urgency != "critical" {
+        fail Error { message: "Unknown notification urgency: ${a.urgency}" }
+    }
+    match a.kind {
+        "command" => {
+            if a.command.is_some() == a.args.is_some() {
+                fail Error { message: "Command action requires exactly one of command or args" }
+            }
+            if a.shell.is_none() { a.shell = .Some(a.command.is_some()) }
+        },
+        "webhook" => {
+            if (a.url ?? "").is_empty() { fail Error { message: "Webhook action requires url" } }
+        },
+        "notify" | "sound" => {},
+        _ => fail Error { message: "Unknown action type: ${a.kind}" },
+    }
+    a
+}
+
+pub fn Rule.action_list(r: Rule) -> Vec<Action> fails { Error } {
+    let out: Vec<Action> = []
+    if r.actions is .List(items) {
+        for item in items.view_of() { out.push(parse_action(item)?) }
+    } else { out.push(parse_action(r.actions)?) }
+    out
+}
+
+priv fn config_range(field: str, value: f64, lo: f64, hi: f64) fails { Error } {
+    if !value.is_finite() || value < lo || value > hi {
+        fail Error { message: "$field must be between $lo and $hi (got $value)" }
+    }
+}
+
+pub fn Config.validate(c: Config) fails { Error } {
+    let e = c.engine
+    config_range("engine.num_threads", e.num_threads.to_f64(), 1.0, 32.0)?
+    config_range("engine.max_active_paths", e.max_active_paths.to_f64(), 1.0, 32.0)?
+    config_range("engine.keywords_threshold", e.keywords_threshold, 0.0, 1.0)?
+    config_range("engine.keywords_score", e.keywords_score, 0.0, 1000000.0)?
+    config_range("engine.num_trailing_blanks", e.num_trailing_blanks.to_f64(), 0.0, 32.0)?
+    config_range("engine.cooldown", e.cooldown, 0.0, 1.0e12)?
+    config_range("engine.global_cooldown", e.global_cooldown, 0.0, 1.0e12)?
+    if e.precision != "int8" && e.precision != "fp32" { fail Error { message: "precision must be int8 or fp32" } }
+    if e.provider != "cpu" { fail Error { message: "onnxrt-blood inference uses the cpu provider" } }
+    let v = c.vad
+    config_range("vad.threshold", v.threshold, 0.0, 1.0)?
+    config_range("vad.min_silence_duration", v.min_silence_duration, 0.05, 5.0)?
+    config_range("vad.min_speech_duration", v.min_speech_duration, 0.02, 2.0)?
+    config_range("vad.pre_roll_ms", v.pre_roll_ms.to_f64(), 0.0, 3000.0)?
+    config_range("vad.hangover_ms", v.hangover_ms.to_f64(), 100.0, 5000.0)?
+    config_range("vad.num_threads", v.num_threads.to_f64(), 1.0, 8.0)?
+    let a = c.audio
+    config_range("audio.sample_rate", a.sample_rate.to_f64(), 8000.0, 48000.0)?
+    config_range("audio.chunk_ms", a.chunk_ms.to_f64(), 16.0, 500.0)?
+    config_range("audio.reconnect_delay", a.reconnect_delay, 0.1, 60.0)?
+    let backends: Vec<str> = ["auto", "pipewire", "pulse", "alsa", "wasapi"]
+    if !backends.contains(a.backend) {
+        fail Error { message: "Unknown audio backend: ${a.backend}" }
+    }
+    if c.feedback.sound is .Some(s) {
+        if s.is_empty() { fail Error { message: "Remove feedback.sound to disable it; it cannot be empty" } }
+    }
+    let names = c.names()?
+    for n in names {
+        if n.name.trim().is_empty() { fail Error { message: "Agent names must not be empty" } }
+    }
+    let action_vars: Vec<str> = ["phrase", "matched", "trigger_id", "hostname", "user", "timestamp"]
+    for r in c.phrases {
+        let templates = r.templates()
+        if templates.is_empty() { fail Error { message: "A phrase rule requires phrase or phrases" } }
+        for text in templates {
+            let keys = template_keys(text)
+            if names.is_empty() && keys.contains("name") { fail Error { message: "{{name}} requires an agent name" } }
+            for key in keys {
+                if action_vars.contains(key) {
+                    fail Error { message: "{{$key}} is only available in actions" }
+                }
+            }
+        }
+        for text in r.may_sound_like {
+            for key in template_keys(text) {
+                if action_vars.contains(key) {
+                    fail Error { message: "{{$key}} is only available in actions" }
+                }
+            }
+        }
+        if r.threshold is .Some(t) { config_range("phrase.threshold", t, 0.0, 1.0)? }
+        if r.boost is .Some(t) { config_range("phrase.boost", t, 0.0, 1000000.0)? }
+        if r.cooldown is .Some(t) { config_range("phrase.cooldown", t, 0.0, 1.0e12)? }
+        r.action_list()?
+    }
+}
+
+pub struct Trigger {
+    pub id: str
+    pub rule: u64
+    pub phrase: str
+    pub name: str = ""
+    pub actions: Vec<Action>
+    pub cooldown: f64
+    pub vars: Map<str, str>
+}
+
+pub struct Variant {
+    pub id: str
+    pub spoken: str
+    pub trigger: u64
+    pub boost: f64
+    pub threshold: f64
+}
+
+pub struct Phrases {
+    pub triggers: Vec<Trigger> = []
+    pub variants: Vec<Variant> = []
+}
+
+pub fn Config.expand(c: Config) -> Phrases fails { Error } {
+    let out = Phrases {}
+    let names = c.names()?
+    let vars: Map<str, str> = Map.new()
+    c.vars.for_each { key, value =>
+        let text = if value.is_null() { "" } else { value.as_str() ?? value.encode() }
+        vars.insert(key.clone(), move text)
+    }
+    for ri in 0..c.phrases.len() {
+        let rule = c.phrases[ri]
+        if !rule.enabled { continue }
+        let templates = rule.templates()
+        for ti in 0..templates.len() {
+            let template = templates[ti]
+            let named = template_keys(template).contains("name")
+            let unnamed: Vec<Name> = [Name { name: "" }]
+            let bindings: [Name] = if named { names.view_of() } else { unnamed.view_of() }
+            for ni in 0..bindings.len() {
+                let name = bindings[ni]
+                let ctx = vars.clone()
+                if named { ctx.insert("name", name.name.clone()) }
+                let id = if named { "${rule.id ?? "rule_$ri"}_t${ti}_n$ni" }
+                    else { (rule.id ?? "rule_${ri}_t$ti").clone() }
+                let trigger = out.triggers.len()
+                out.triggers.push(Trigger {
+                    id, rule: ri, phrase: render_template(template, ctx, false), name: name.name.clone(),
+                    actions: rule.action_list()?, cooldown: rule.cooldown ?? c.engine.cooldown, vars: vars.clone(),
+                })
+                let texts: Vec<str> = [template.clone()]
+                for text in rule.may_sound_like { if !texts.contains(text) { texts.push(text.clone()) } }
+                let spellings: Vec<str> = [name.name.trim()]
+                if named {
+                    for alias in name.may_sound_like {
+                        let spelling = alias.trim()
+                        // A blank spelling would turn "Hey {{name}}" into just "Hey".
+                        if !spelling.is_empty() && !spellings.contains(spelling) { spellings.push(move spelling) }
+                    }
+                }
+                let seen: std.Set<str> = std.Set.new()
+                for text in texts {
+                    for spelling in spellings {
+                        if named { ctx.insert("name", spelling.clone()) }
+                        let spoken = render_template(text, ctx, false).trim()
+                        if spoken.is_empty() || !seen.insert(spoken.clone()) { continue }
+                        out.variants.push(Variant {
+                            id: "kw_${out.variants.len()}", spoken, trigger,
+                            boost: rule.boost ?? c.engine.keywords_score,
+                            threshold: rule.threshold ?? c.engine.keywords_threshold,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}

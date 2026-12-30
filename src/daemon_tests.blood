@@ -1,0 +1,144 @@
+namespace phrasehook
+
+test "control reload waits for its own build and reports the active status on error" {
+    let c = ControlState {}
+    c.status.audio_device = "before"
+    let first = ControlExchange { deadline: CONTROL_TIMEOUT_NS }
+    let next = ControlExchange { deadline: CONTROL_TIMEOUT_NS }
+    first.rx.push_str("{\"command\":\"reload\"}\n")
+    assert(first.advance(mut c, 0))
+    assert(!first.reading() && first.tx.is_empty() && c.reload)
+    c.begin_reload()
+    next.rx.push_str("{\"command\":\"reload\"}\n")
+    assert(next.advance(mut c, 1))
+    assert(!next.reading() && next.tx.is_empty() && c.reload)
+    // Both clients stay connected past the deadline for ordinary commands.
+    assert(first.advance(mut c, CONTROL_TIMEOUT_NS + 1))
+    assert(first.tx.is_empty())
+    c.finish_reload("invalid model")
+    assert(first.advance(mut c, CONTROL_TIMEOUT_NS + 2))
+    assert(next.advance(mut c, CONTROL_TIMEOUT_NS + 2))
+    let failed: Status = std.json.decode(first.tx.to_str()?.trim())?
+    assert(!failed.ok && failed.error == "invalid model")
+    assert(failed.audio_device == "before" && c.status.ok)
+    assert(next.tx.is_empty())
+    c.begin_reload()
+    c.status.audio_device = "after"
+    c.finish_reload("")
+    assert(next.advance(mut c, CONTROL_TIMEOUT_NS + 3))
+    let succeeded: Status = std.json.decode(next.tx.to_str()?.trim())?
+    assert(succeeded.ok && succeeded.error.is_empty() && succeeded.audio_device == "after")
+}
+
+test "control framing rejects malformed and overlong requests and expires idle peers" {
+    let c = ControlState {}
+    for malformed in ["\n", "   \n", "{\n", "{}\n", "[]\n"] {
+        let io = ControlExchange { deadline: CONTROL_TIMEOUT_NS }
+        io.rx.push_str(malformed)
+        assert(io.advance(mut c, 0))
+        let reply: Status = std.json.decode(io.tx.to_str()?.trim())?
+        assert(!reply.ok && !reply.error.is_empty())
+    }
+    let invalid = ControlExchange { deadline: CONTROL_TIMEOUT_NS }
+    invalid.rx.push_byte(255)
+    invalid.rx.push_byte(10)
+    assert(invalid.advance(mut c, 0))
+    let bad: Status = std.json.decode(invalid.tx.to_str()?.trim())?
+    assert(!bad.ok)
+    let partial = ControlExchange { deadline: CONTROL_TIMEOUT_NS }
+    partial.rx.push_str("{\"command\":")
+    assert(partial.advance(mut c, 0) && partial.reading())
+    assert(!partial.advance(mut c, CONTROL_TIMEOUT_NS))
+    let oversized = ControlExchange { deadline: CONTROL_TIMEOUT_NS }
+    let bytes: Vec<u8> = Vec.filled(4096, 32)
+    oversized.rx.push_bytes(bytes)
+    assert(!oversized.advance(mut c, 0))
+    assert(!c.stop && !c.reload && !c.reset)
+}
+
+priv fn write_log_batch(path: str, prefix: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..20 { if (try append_log(path, "$prefix $i\n")).is_err() { return false } }
+    true
+}
+
+test "log rotation keeps the latest full file and concurrent writers append complete lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("phrasehook-log-")?
+        defer { temp.close()? }
+        let current = temp.join("daemon.log")?
+        let backup = temp.join("daemon.log.1")?
+        let full: Vec<u8> = Vec.filled(MAX_LOG_BYTES, 65)
+        std.sys.Fs.write(current, full)?
+        append_log(current, "second\n")?
+        append_log(current, "third\n")?
+        assert(std.sys.Fs.read_text(current)? == "second\nthird\n")
+        assert(std.sys.Fs.stat(backup)?.len == MAX_LOG_BYTES)
+        std.sys.Fs.write(current, Vec.filled(MAX_LOG_BYTES + 1, 66))?
+        scope {
+            let a = fork { write_log_batch(current, "worker1") }
+            let b = fork { write_log_batch(current, "worker2") }
+            let main = write_log_batch(current, "daemon")
+            let first = std.tasks.Task.join_ok(move a)
+            let second = std.tasks.Task.join_ok(move b)
+            assert(main && first && second)
+        }
+        let rows = std.sys.Fs.read_text(current)?.lines()
+        assert(rows.len() == 60)
+        for i in 0..20 {
+            assert(rows.contains("worker1 $i") && rows.contains("worker2 $i") && rows.contains("daemon $i"))
+        }
+        assert(std.sys.Fs.stat(backup)?.len == MAX_LOG_BYTES + 1)
+    }
+}
+
+test "cancelling a reload during an HTTP body read does not wait for the model timeout" {
+    // The bytecode VM does not implement native task scope cancellation.
+    if std.perf.steps() != 0 { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        let temp = std.test.TempDir.with_prefix("phrasehook-cancel-")?
+        defer { temp.close()? }
+        let dest = temp.join("model")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer { std.sys.Net.close_quiet(move listener) }
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://127.0.0.1:$port/model"
+        // Keep the accepted socket open until the cancelled scope has shut down.
+        let peers = Vec.new_linear<std.os.Fd>()
+        defer { peers.drain_with { move peer => std.sys.Net.close_quiet(move peer) } }
+        let cancelling: u64 = 0
+        provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+            scope {
+                let job = fork {
+                    let result: Option<()> = try download(url, dest, "")
+                    result.is_some()
+                }
+                defer { std.tasks.Task.cancel(move job) }
+                let p = std.sys.Poll.open()?
+                defer { std.sys.Poll.close(mut p)? }
+                let events: Vec<std.sys.PollEvent> = []
+                std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+                assert(std.sys.Poll.wait(mut p, mut events, .Some(5000000000))? > 0)
+                peers.push_linear(std.sys.Net.accept_nonblocking(listener)?)
+                std.sys.Poll.deregister_fd(mut p, listener.borrow())?
+                std.sys.Poll.register_fd(mut p, peers[0].borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+                let request = std.bytes.Bytes.new()
+                while !request.to_str()?.contains("\r\n\r\n") {
+                    assert(std.sys.Poll.wait(mut p, mut events, .Some(5000000000))? > 0)
+                    assert(std.sys.Net.recv_upto(peers[0], mut request, 4096)? > 0)
+                }
+                assert(request.to_str()?.contains("GET /model "))
+                std.sys.Net.send(peers[0], std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial"))?
+                let deadline = std.sys.Clock.now() + 5000000000
+                while http.ClientReactorCtrl.open_body_count() == 0 && std.sys.Clock.now() < deadline {
+                    assert(std.sys.Poll.wait(mut p, mut events, .Some(1000000))? == 0)
+                }
+                assert(http.ClientReactorCtrl.open_body_count() == 1)
+                assert(!std.tasks.Task.is_finished(job))
+                cancelling = std.sys.Clock.now()
+            }
+        }
+        assert(std.sys.Clock.now() - cancelling < 3000000000)
+        assert(!std.sys.Fs.exists(dest)?)
+    }
+}

@@ -1,0 +1,263 @@
+namespace phrasehook
+
+// Style handles belong to a single View. Resolve them once per draw, including
+// the viewport-dependent dimensions used by all three settings pages.
+priv struct GuiTheme {
+    sidebar: f32
+    inset: f32
+    narrow: bool
+    stacked: bool
+    tiny: bool
+    title: ui.StyleId
+    heading: ui.StyleId
+    label: ui.StyleId
+    muted: ui.StyleId
+    accent: ui.StyleId
+    surface: ui.StyleId
+    line: ui.StyleId
+    primary: ui.StyleId
+    button: ui.StyleId
+    quiet: ui.StyleId
+    danger: ui.StyleId
+    field: ui.StyleId
+    selected: ui.StyleId
+    segment: ui.StyleId
+    track: ui.StyleId
+}
+
+priv const GUI_INK: u32 = 0xe9edf4
+priv const GUI_MUTED: u32 = 0xa2acbb
+priv const GUI_ACCENT: u32 = 0x8bc8fe
+priv const GUI_EDGE: u32 = 0x313640
+
+priv fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn gui_type(mut v: ui.View<GuiMessage>, rgb: u32, size: f32, bold: bool) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ink(rgb)), font: ui.Font {
+        size_pt: size, face: if bold { ui.FACE_SEMIBOLD } else { 0u8 },
+    } })
+}
+
+priv fn gui_theme(mut v: ui.View<GuiMessage>) -> GuiTheme {
+    let width = v.width()
+    let narrow = width < 800.0
+    let sidebar: f32 = if narrow { 0.0 } else { 212.0 }
+    let inset: f32 = if width < 560.0 { 12.0 } else if width < 1020.0 { 22.0 } else { 36.0 }
+    let button = ui.Style {
+        bg: .Some(ink(0x2a2f38)), hover_bg: .Some(ink(0x363e49)), pressed_bg: .Some(ink(0x414b59)),
+        color: .Some(ink(GUI_INK)), border_w: 1.0, border: .Some(ink(0x3c434f)),
+        hover_border: .Some(ink(0x566272)), radius: 7.0, pad: ui.Insets.xy(13.0, 8.0),
+        font: ui.Font { size_pt: 13.0, align: .Center },
+    }
+    let quiet = ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(0x2b313b)), pressed_bg: .Some(ink(0x343e4c)),
+        color: .Some(ink(GUI_MUTED)), hover_color: .Some(ink(GUI_INK)), border_w: 0.0,
+        pad: ui.Insets.xy(9.0, 8.0), ..button
+    }
+    GuiTheme {
+        sidebar, inset, narrow, stacked: width - sidebar - inset * 2.0 < 620.0, tiny: width < 460.0,
+        title: gui_type(mut v, GUI_INK, if width < 460.0 { 20.0 } else { 25.0 }, true),
+        heading: gui_type(mut v, GUI_INK, 16.0, true),
+        label: gui_type(mut v, GUI_INK, 14.0, false),
+        muted: gui_type(mut v, GUI_MUTED, 12.5, false),
+        accent: gui_type(mut v, GUI_ACCENT, 13.0, true),
+        surface: v.style(ui.Style { bg: .Some(ink(0x1e222a)), radius: 13.0 }.with_border(1.0, ink(GUI_EDGE))),
+        line: v.style(ui.Style { bg: .Some(ink(GUI_EDGE)) }),
+        primary: v.style(ui.Style {
+            bg: .Some(ink(GUI_ACCENT)), hover_bg: .Some(ink(0xa7d6ff)), pressed_bg: .Some(ink(0x70b6f5)),
+            color: .Some(ink(0x102336)), font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, align: .Center },
+            border_w: 0.0, ..button
+        }),
+        button: v.style(button),
+        quiet: v.style(quiet),
+        danger: v.style(ui.Style { color: .Some(ink(0xff9b9b)), hover_bg: .Some(ink(0x462e36)),
+            hover_color: .Some(ink(0xffb3b3)), ..quiet }),
+        field: v.style(ui.Style {
+            bg: .Some(ink(0x15191f)), radius: 7.0, color: .Some(ink(GUI_INK)),
+            border_w: 1.0, border: .Some(ink(0x383f4a)), hover_border: .Some(ink(0x596878)),
+            pressed_border: .Some(ink(GUI_ACCENT)), caret_ink: .Some(ink(GUI_ACCENT)),
+            pad: ui.Insets.xy(10.0, 0.0), font: ui.Font { size_pt: 13.5 },
+        }),
+        selected: v.style(ui.Style { bg: .Some(ink(0x30485e)), hover_bg: .Some(ink(0x3a5369)),
+            pressed_bg: .Some(ink(0x3a5369)), color: .Some(ink(0xbde0ff)), hover_color: .Some(ink(0xdcefff)),
+            pad: ui.Insets.xy(9.0, 6.0), radius: 6.0, ..quiet }),
+        segment: v.style(ui.Style { pad: ui.Insets.xy(9.0, 6.0), radius: 6.0, ..quiet }),
+        track: v.style(ui.Style { bg: .Some(ink(0x13171d)), radius: 9.0 }.with_border(1.0, ink(GUI_EDGE))),
+    }
+}
+
+priv fn gui_card(t: GuiTheme) -> ui.Box {
+    ui.Box { style: t.surface, gap: 14.0, pad: ui.Insets.xy(if t.tiny { 14.0 } else { 20.0 }, 17.0) }
+}
+
+priv fn gui_divider(mut v: ui.View<GuiMessage>, t: GuiTheme, key: str) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: t.line })
+}
+
+priv fn gui_button(mut v: ui.View<GuiMessage>, key: str, label: str, style: ui.StyleId, move msg: GuiMessage) {
+    v.button_box(key, label, .Hug, .Fixed(34.0), style, move msg)
+}
+
+priv fn gui_command(mut v: ui.View<GuiMessage>, s: GuiState, tag: str, label: str, progress: str,
+    style: ui.StyleId, move args: Vec<str>) {
+    let text = if s.pending.contains(tag) { progress } else { label }
+    gui_button(mut v, tag, text, style, .Command { args: move args, tag: tag.clone() })
+}
+
+priv fn gui_switch(mut v: ui.View<GuiMessage>, key: str, label: str, on: bool, move msg: GuiMessage) {
+    let track = v.style(ui.Style {
+        bg: .Some(ink(if on { GUI_ACCENT } else { 0x505967 })),
+        hover_bg: .Some(ink(if on { 0xadd9ff } else { 0x687586 })), radius: 12.0,
+    })
+    let knob = v.style(ui.Style { bg: .Some(ink(if on { 0x11283a } else { 0xeef2f7 })), radius: 9.0 })
+    v.row(key, ui.Box { w: .Fixed(42.0), h: .Fixed(24.0), pad: ui.Insets.all(3.0),
+        align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        v.rect("knob", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: knob })
+    }
+    v.on_click(move msg)
+    v.describe_label(label)
+    v.describe_switch(on)
+}
+
+// Keep the control next to its label on a desktop and below it on smaller windows.
+priv fn gui_row(mut v: ui.View<GuiMessage>, t: GuiTheme, key: str, label: str, hint: str,
+    control: |mut ui.View<GuiMessage>| -> ()) {
+    let box = ui.Box { gap: if t.stacked { 9.0 } else { 14.0 }, align: if t.stacked { .Start } else { .Center } }
+    let g = if t.stacked { v.open_col(key, box) } else { v.open_row(key, box) }
+    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+        v.text("label", label, t.label)
+        if !hint.is_empty() { v.text("hint", hint, t.muted) }
+    }
+    control(mut v)
+    v.end(move g)
+}
+
+priv fn gui_section(mut v: ui.View<GuiMessage>, t: GuiTheme, icon: str, title: str) {
+    v.row("heading", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+        gui_icon(mut v, icon, GUI_ACCENT)
+        v.text("title", title, t.heading)
+        v.describe_heading()
+    }
+}
+
+priv fn gui_disclosure(mut v: ui.View<GuiMessage>, t: GuiTheme, key: str, label: str, expanded: bool, move msg: GuiMessage) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0), style: t.quiet }) { mut v =>
+        v.text("title", label, t.muted)
+        gui_icon(mut v, if expanded { "up" } else { "down" }, GUI_MUTED)
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+priv fn gui_remove(mut v: ui.View<GuiMessage>, t: GuiTheme, label: str, move msg: GuiMessage) {
+    v.row("remove", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center,
+        style: t.danger, pad: ui.Insets.zero() }) { mut v =>
+        gui_icon(mut v, "trash", GUI_MUTED)
+    }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+// Small native vector glyphs work on both desktop backends without an icon font.
+priv fn segment(mut c: ui.canvas.Ctx, st: ui.canvas.StrokeStyle, x: f32, y: f32, u: f32, w: f32) {
+    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(u, w), st)
+}
+
+priv fn gui_logo(mut v: ui.View<GuiMessage>) {
+    v.canvas_static("brand", ui.Size { w: 31.0, h: 31.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 5.0, ink: ink(GUI_ACCENT), caps: ui.CAP_ROUND }
+        segment(mut c, st, 3.0, 17.0, 3.0, 23.0)
+        segment(mut c, st, 9.0, 14.0, 9.0, 25.0)
+        segment(mut c, st, 15.0, 18.0, 15.0, 25.0)
+        c.cubic_bezier(ui.canvas.Pt.new(15.0, 25.0), ui.canvas.Pt.new(24.0, 27.0),
+            ui.canvas.Pt.new(27.5, 23.0), ui.canvas.Pt.new(27.5, 15.0), st)
+        c.cubic_bezier(ui.canvas.Pt.new(27.5, 15.0), ui.canvas.Pt.new(27.5, 8.0),
+            ui.canvas.Pt.new(25.0, 4.0), ui.canvas.Pt.new(19.0, 4.0), st)
+    }
+    v.decorative()
+}
+
+priv fn gui_icon(mut v: ui.View<GuiMessage>, kind: str, rgb: u32) {
+    v.canvas_static("icon", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.6, ink: ink(rgb), caps: ui.CAP_ROUND }
+        match kind {
+            "General" => {
+                for (x, y) in [(6.0f32, 4.0f32), (12.0, 9.0), (6.0, 14.0)] {
+                    segment(mut c, st, 2.0, y, x - 1.8, y)
+                    segment(mut c, st, x + 1.8, y, 16.0, y)
+                    c.arc(ui.canvas.Pt.new(x, y), 1.8, 0.0, 6.28318, st)
+                }
+            },
+            "Phrases" => {
+                segment(mut c, st, 4.0, 2.5, 14.0, 2.5)
+                c.arc(ui.canvas.Pt.new(14.0, 4.5), 2.0, -1.571, 0.0, st)
+                segment(mut c, st, 16.0, 4.5, 16.0, 11.0)
+                c.arc(ui.canvas.Pt.new(14.0, 11.0), 2.0, 0.0, 1.571, st)
+                segment(mut c, st, 14.0, 13.0, 7.0, 13.0)
+                segment(mut c, st, 7.0, 13.0, 2.0, 16.0)
+                segment(mut c, st, 2.0, 16.0, 2.0, 4.5)
+                c.arc(ui.canvas.Pt.new(4.0, 4.5), 2.0, 3.142, 4.712, st)
+                segment(mut c, st, 5.5, 6.5, 12.5, 6.5)
+                segment(mut c, st, 5.5, 9.5, 10.0, 9.5)
+            },
+            "Labs" => {
+                segment(mut c, st, 5.5, 2.0, 12.5, 2.0)
+                segment(mut c, st, 7.0, 2.0, 7.0, 7.0)
+                segment(mut c, st, 11.0, 2.0, 11.0, 7.0)
+                segment(mut c, st, 7.0, 7.0, 2.5, 14.5)
+                segment(mut c, st, 11.0, 7.0, 15.5, 14.5)
+                c.quad_bezier(ui.canvas.Pt.new(2.5, 14.5), ui.canvas.Pt.new(1.7, 16.0), ui.canvas.Pt.new(4.0, 16.0), st)
+                c.quad_bezier(ui.canvas.Pt.new(15.5, 14.5), ui.canvas.Pt.new(16.3, 16.0), ui.canvas.Pt.new(14.0, 16.0), st)
+                segment(mut c, st, 4.0, 16.0, 14.0, 16.0)
+                segment(mut c, st, 5.0, 11.0, 13.0, 11.0)
+            },
+            "mic" => {
+                c.arc(ui.canvas.Pt.new(9.0, 4.5), 3.0, 3.142, 6.283, st)
+                c.arc(ui.canvas.Pt.new(9.0, 8.0), 3.0, 0.0, 3.142, st)
+                for x in [6.0f32, 12.0] { segment(mut c, st, x, 4.5, x, 8.0) }
+                c.arc(ui.canvas.Pt.new(9.0, 8.0), 5.8, 0.0, 3.142, st)
+                segment(mut c, st, 9.0, 14.0, 9.0, 16.7)
+            },
+            "wave" => {
+                let heights: Vec<f32> = [2.0, 4.0, 7.0, 3.0, 5.0, 2.0]
+                for i in 0..heights.len() {
+                    let x = 1.5 + 3.0 * i.to_f32()
+                    segment(mut c, st, x, 9.0 - heights[i], x, 9.0 + heights[i])
+                }
+            },
+            "bell" => {
+                c.arc(ui.canvas.Pt.new(9.0, 7.0), 5.0, 3.142, 6.283, st)
+                c.quad_bezier(ui.canvas.Pt.new(4.0, 7.0), ui.canvas.Pt.new(4.0, 11.0), ui.canvas.Pt.new(2.5, 13.0), st)
+                c.quad_bezier(ui.canvas.Pt.new(14.0, 7.0), ui.canvas.Pt.new(14.0, 11.0), ui.canvas.Pt.new(15.5, 13.0), st)
+                segment(mut c, st, 2.5, 13.0, 15.5, 13.0)
+                c.arc(ui.canvas.Pt.new(9.0, 14.5), 1.8, 0.45, 2.69, st)
+            },
+            "person" => {
+                c.arc(ui.canvas.Pt.new(9.0, 5.5), 3.5, 0.0, 6.283, st)
+                c.arc(ui.canvas.Pt.new(9.0, 17.0), 6.0, 3.35, 6.07, st)
+            },
+            "lock" => {
+                c.arc(ui.canvas.Pt.new(9.0, 5.0), 3.5, 3.142, 6.283, st)
+                for x in [5.5f32, 12.5] { segment(mut c, st, x, 5.0, x, 7.5) }
+                for x in [3.0f32, 15.0] { segment(mut c, st, x, 7.5, x, 16.0) }
+                for y in [7.5f32, 16.0] { segment(mut c, st, 3.0, y, 15.0, y) }
+                segment(mut c, st, 9.0, 11.0, 9.0, 12.5)
+            },
+            "trash" => {
+                segment(mut c, st, 2.5, 4.5, 15.5, 4.5)
+                segment(mut c, st, 6.5, 2.0, 11.5, 2.0)
+                segment(mut c, st, 4.0, 5.0, 5.0, 16.0)
+                segment(mut c, st, 14.0, 5.0, 13.0, 16.0)
+                segment(mut c, st, 5.0, 16.0, 13.0, 16.0)
+                for x in [7.5f32, 10.5] { segment(mut c, st, x, 8.0, x, 12.5) }
+            },
+            "up" | "down" => {
+                let a: f32 = if kind == "up" { 11.0 } else { 7.0 }
+                segment(mut c, st, 4.5, a, 9.0, 18.0 - a)
+                segment(mut c, st, 9.0, 18.0 - a, 13.5, a)
+            },
+            _ => {},
+        }
+    }
+    v.decorative()
+}

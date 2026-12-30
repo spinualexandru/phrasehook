@@ -6,7 +6,7 @@
 
 Say a phrase, and your computer runs a command.
 
-phrasehook listens for wake phrases you choose ("Hey, Newton") and answers with a command, a notification, a sound or a webhook. It runs entirely on your own machine, on Linux and Windows: nothing to train, and nothing sent to the cloud.
+Phrasehook listens for wake phrases you choose, such as “Hey, Newton”, and responds with a command, notification, sound or webhook. Speech recognition runs locally on Linux and Windows without training. Audio stays on your computer. Webhooks send the data you configure to the URL you choose.
 
 ## Install
 
@@ -21,9 +21,16 @@ chmod +x phrasehook-*.AppImage
 ./phrasehook-*.AppImage init
 ```
 
-The AppImage is the whole `phrasehook` command: wherever this page says `phrasehook`, run the file instead. Opened from a file manager, it shows the settings window. It needs PipeWire or PulseAudio, and glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later).
+Run the AppImage wherever this page uses `phrasehook`. Opening it from a file manager shows the settings window. It needs glibc 2.35 or newer and a microphone backend such as PipeWire, PulseAudio, or ALSA. The settings window uses Wayland or X11 and requires a working Vulkan driver. The renderer is bundled.
 
-**From source.** `cargo install --path .`; see [DEVELOPMENT.md](DEVELOPMENT.md).
+**From source.** Install Blood 0.0.28, Clang 19 or newer, Python 3, Git, `just`, and the [native UI dependencies](DEVELOPMENT.md#linux). From the project root on Linux, run
+
+```bash
+just build
+target/blood/phrasehook gui
+```
+
+[DEVELOPMENT.md](DEVELOPMENT.md) also covers Windows builds and verification. Phrasehook uses `onnxrt-blood` for inference and Blood's native UI for settings.
 
 ## Get started
 
@@ -39,14 +46,15 @@ If something doesn't work, `phrasehook doctor` checks your microphone, models an
 
 ## Settings window
 
-`phrasehook gui` (or the Start menu shortcut on Windows) opens the settings window. Run `phrasehook init` once before using it.
+`phrasehook gui` (or the Start menu shortcut on Windows) opens the native Blood settings window, creating a starter configuration if necessary.
 
-- **General** switches the background service on and off (**Run in background**).
-- **Phrases** edits the names your computer answers to, your phrases, and what each one does. Press **Save**, and the running service picks up the change by itself.
+- **General** shows the service status and lets you choose a microphone, speech model, and detection feedback. Open **Manage** for startup options or **Advanced settings** to tune recognition, voice activity detection, and audio capture.
+- **Phrases** edits the names your computer answers to and the phrases it listens for. Expand a phrase's action count to edit what happens when you say it. **Advanced** shows phonetic aliases, additional phrases, and the full action JSON.
+- **Labs** checks the saved configuration, local models, and microphone. It also shows expanded phrases and lets you edit template variables.
 
-Saving changes only what you edited: comments and settings the window doesn't show stay as they are in the file.
+**Save changes** validates the configuration, detects external edits, and writes atomically. The running service picks up the change automatically. Editing individual fields preserves neighboring TOML comments and layout.
 
-The window has no title bar. Drag it by the sidebar, and resize it from its edges. Ctrl+W closes it into the tray, and Ctrl+Q quits.
+The window uses native desktop decorations. Closing hides it when a tray adapter is available (optional `yad` on Linux, Windows Forms via PowerShell on Windows). Use the tray menu to reopen, pause, resume, or quit. Otherwise closing quits the settings window.
 
 ## Configuration
 
@@ -83,9 +91,9 @@ phrase = "Goodnight, Newton"
   command = "systemctl suspend"
 ```
 
-The starter config from `phrasehook init` explains the other settings in its comments: the model, how sensitive it is, and which microphone it uses. `phrasehook phrases` shows every phrase phrasehook is listening for.
+The starter config from `phrasehook init` includes the model, detection threshold and microphone settings. Run `phrasehook phrases` to see the active phrases and their pronunciations.
 
-**High CPU while idle?** Older starter configs set `num_threads = 2` under `[engine]`. Set it to `1` (the new default) or choose **General → Engine → Advanced → Threads** in the settings window. Extra model threads can spend CPU time waiting for audio.
+**High CPU while idle?** Set `num_threads = 1` under `[engine]` and enable voice activity gating, or adjust those settings on the **General** page.
 
 **Heard wrong, or not at all?** Add the way it comes out to `may_sound_like`, spelled as it sounds. Made-up words are fine.
 
@@ -96,7 +104,7 @@ The starter config from `phrasehook init` explains the other settings in its com
 | `command` | Runs `command = "..."` in a shell (`/bin/sh` on Linux, PowerShell on Windows), or a program directly with `args = [...]` |
 | `notify` | Shows a desktop notification (`title`, `body`) |
 | `sound` | Plays `"chime"`, `"ding"`, `"pop"` or a sound file |
-| `webhook` | Sends an HTTP request with a JSON body (`url`, `method`, `headers`, `payload`) |
+| `webhook` | Sends an HTTP request (`url`, `method`, `headers`, `payload`). Objects use JSON and strings use plain text unless you set `Content-Type` |
 
 ### Variables
 
@@ -122,6 +130,7 @@ phrasehook phrases              # Show the phrases it listens for
 phrasehook devices              # List microphones
 phrasehook test                 # Try your phrases live (add --execute to run actions)
 phrasehook test --wav clip.wav  # Try them on a recording
+phrasehook test --json          # Print one JSON object per live detection
 phrasehook run                  # Listen in this terminal, until Ctrl+C
 phrasehook stop                 # Stop it from another terminal
 
@@ -144,8 +153,8 @@ phrasehook model download       # Download a model
 **Linux**
 
 - The background service is a `systemd --user` service.
-- It records with `pw-cat` (PipeWire) or `parec` (PulseAudio), and follows your default microphone. Without either, see the ALSA build in [DEVELOPMENT.md](DEVELOPMENT.md).
-- Sounds play through `pw-play`, `paplay` or `aplay`.
+- It records with `pw-cat` (PipeWire), `parec` (PulseAudio), or `arecord` (ALSA). The ALSA backend needs no special build.
+- Sounds play through `pw-play`, `paplay`, `ffplay` or `aplay`.
 
 **Windows**
 
@@ -161,7 +170,7 @@ phrasehook model download       # Download a model
 
 ## How it works
 
-phrasehook spots your phrases with a small speech model ([sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)) that understands words it was never trained on, which is why any phrase or made-up name works straight away. A second, tiny model notices when someone is speaking, so the first one only runs then and phrasehook uses almost no CPU in a quiet room. Both run on your computer.
+Phrasehook runs the Zipformer keyword models distributed by [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) through [onnxrt-blood](https://github.com/spinualexandru/onnxrt-blood). Feature extraction, Unicode normalization, SentencePiece tokenization, streaming decoding, Silero voice gating, and inference run in Blood on your computer.
 
 More detail, and how to build and package phrasehook, is in [DEVELOPMENT.md](DEVELOPMENT.md).
 

@@ -1,0 +1,129 @@
+namespace phrasehook
+
+pub struct ModelSpec {
+    pub name: str
+    pub directory: str
+    pub digest: str
+    pub description: str
+}
+
+pub fn model_registry() -> Vec<ModelSpec> {
+    [
+        ModelSpec { name: "gigaspeech-en", directory: "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01",
+            digest: "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a",
+            description: "English open-vocabulary Zipformer 3.3M, BPE (16 MB)" },
+        ModelSpec { name: "zh-en", directory: "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20",
+            digest: "68447f4fbc67e70eee3a93961f36e81e98f47aef73ce7e7ca00885c6cd3616a6",
+            description: "Chinese + English Zipformer 3M, phone+ppinyin (31 MB)" },
+    ]
+}
+
+pub fn model_directory(name: str, root: str) -> str needs { std.sys.Env } {
+    for spec in model_registry() { if spec.name == name { return std.path.join(root, spec.directory) } }
+    expand_user(name)
+}
+
+priv fn vad_installed(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.len > 100000
+}
+
+// Use the runtime's file resolver without opening sessions or starting downloads.
+priv fn installed_models(root: str) -> std.Set<str> needs { std.sys.Fs } {
+    let installed = std.Set.new<str>()
+    for spec in model_registry() {
+        let files: Option<ModelFiles> = try resolve_model(std.path.join(root, spec.directory), "int8")
+        if files.is_some() { let _ = installed.insert(spec.name.clone()) }
+    }
+    if vad_installed(std.path.join(root, "silero_vad.onnx")) ?? false {
+        let _ = installed.insert("silero-vad")
+    }
+    installed
+}
+
+priv fn download(url: str, dest: str, digest: str) needs { http.Client, std.sys.Fs, std.sys.Stdio }
+    fails { Error, std.sys.IoError } {
+    std.sys.Stdio.eprintln("Downloading $url")
+    let request = http.ClientRequest.get(url)
+    request.max_response_bytes = 128 * 1024 * 1024
+    request.timeout = http.ClientTimeout { connect_ms: 60000, headers_ms: 60000, idle_ms: 60000, total_ms: 600000 }
+    let response = provide { http.Client.Redirects(http.RedirectConfig {}) } {
+        http.Client.execute(request) catch { e => fail Error { message: e.describe() } }
+    }
+    if !response.is_ok() { fail Error { message: "Download returned HTTP ${response.status}: $url" } }
+    if !digest.is_empty() {
+        let got = std.enc.hex_32(std.crypto.sha256(response.bytes()))
+        if got != digest { fail Error { message: "Model checksum mismatch: expected $digest, got $got" } }
+    }
+    std.sys.Fs.write_atomic(dest, response.bytes())?
+}
+
+// A waiting daemon reload must be able to stop even if another installer owns the lock.
+priv fn lock_install(fd: std.os.Fd) needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    loop {
+        if std.tasks.scope_cancelled() { fail Error { message: "Model installation cancelled" } }
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+                continue
+            },
+            e => fail e,
+        }
+        return
+    }
+}
+
+pub fn ensure_model(name: str, precision: str, root: str, auto_download: bool) -> ModelFiles
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, http.Client }
+    fails { Error, std.sys.IoError } {
+    let target = model_directory(name, root)
+    if std.sys.Fs.exists(std.path.join(target, "tokens.txt"))? { return resolve_model(target, precision)? }
+    let specs = model_registry()
+    let chosen: Vec<ModelSpec> = specs.filter { s => s.name == name }
+    if chosen.is_empty() { return resolve_model(target, precision)? }
+    if !auto_download { fail Error { message: "Model '$name' is not installed. Run 'phrasehook model download $name'." } }
+    let spec = chosen[0]
+    std.sys.Fs.make_dir_all(root)?
+    let lock = std.sys.Fs.open(std.path.join(root, ".install.lock"), .ReadWriteCreateNoFollow)?
+    defer { std.sys.Fs.close_quiet(move lock) }
+    lock_install(lock)?
+    if std.sys.Fs.exists(std.path.join(target, "tokens.txt"))? { return resolve_model(target, precision)? }
+    let (pid, nonce) = std.sys.Fs.temp_seed(root)
+    let stage = std.path.join(root, ".install-$pid-$nonce")
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    defer { std.sys.Fs.remove_tree(stage) catch { e => std.sys.Stdio.eprintln("Cannot remove model staging directory $stage: ${e.kind}") } }
+    let archive = std.path.join(stage, "model.tar.bz2")
+    download("https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/${spec.directory}.tar.bz2", archive, spec.digest)?
+    run_command(["tar", "-xjf", archive, "-C", stage.clone()])?
+    let extracted = std.path.join(stage, spec.directory)
+    resolve_model(extracted, precision)?
+    if std.sys.Fs.exists(target)? {
+        fail Error { message: "An incomplete model directory already exists: $target. Move it aside before downloading again." }
+    }
+    std.sys.Fs.rename(extracted, target)?
+    resolve_model(target, precision)?
+}
+
+pub fn ensure_vad(root: str, auto_download: bool) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { Error, std.sys.IoError } {
+    let path = std.path.join(root, "silero_vad.onnx")
+    if vad_installed(path)? { return path }
+    if !auto_download { fail Error { message: "Silero VAD is missing. Run 'phrasehook model download'." } }
+    std.sys.Fs.make_dir_all(root)?
+    let lock = std.sys.Fs.open(std.path.join(root, ".vad-install.lock"), .ReadWriteCreateNoFollow)?
+    defer { std.sys.Fs.close_quiet(move lock) }
+    lock_install(lock)?
+    if !vad_installed(path)? {
+        download("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx", path,
+            "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6")?
+    }
+    path
+}
+
+pub fn open_engine(config: Config, auto_download: bool) -> Engine
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, http.Client }
+    fails { Error, std.sys.IoError, std.Malformed, onnxrt.Error } {
+    let root = models_dir()
+    let files = ensure_model(config.engine.model, config.engine.precision, root, auto_download)?
+    let vad = if config.vad.enabled { ensure_vad(root, auto_download)? } else { "" }
+    Engine.open(config, files, vad)?
+}

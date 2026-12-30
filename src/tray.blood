@@ -1,0 +1,76 @@
+namespace phrasehook
+
+/// Desktop tray adapters send fixed messages to the Blood window over their stdout pipe.
+/// Linux desktops without a tray host/helper retain ordinary close-to-quit behavior.
+pub fn tray_command() -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        return .Some(powershell_command(r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$tray = New-Object System.Windows.Forms.NotifyIcon
+$tray.Icon = [System.Drawing.SystemIcons]::Application
+$tray.Text = 'Phrasehook'
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$open = $menu.Items.Add('Open settings')
+$toggle = $menu.Items.Add('Pause / resume listening')
+$quit = $menu.Items.Add('Quit settings')
+$open.add_Click({ [Console]::WriteLine('open'); [Console]::Out.Flush() })
+$toggle.add_Click({ [Console]::WriteLine('toggle'); [Console]::Out.Flush() })
+$quit.add_Click({ [Console]::WriteLine('quit'); [Console]::Out.Flush() })
+$tray.add_DoubleClick({ [Console]::WriteLine('open'); [Console]::Out.Flush() })
+$tray.ContextMenuStrip = $menu
+$tray.Visible = $true
+try { [System.Windows.Forms.Application]::Run() } finally { $tray.Dispose() }
+"#))
+    }
+    if std.sys.which("yad", .BinaryOnly).is_none() { return .None }
+    let command = std.sys.command("yad")
+    command.args = ["--notification", "--image=audio-input-microphone", "--text=Phrasehook",
+        "--command=echo open", "--menu=Open settings!echo open|Pause / resume!echo toggle|Quit settings!echo quit"]
+    .Some(move command)
+}
+
+pub struct Tray {
+    priv children: Vec<std.sys.IoChild>
+    priv pending: str = ""
+}
+
+pub fn Tray.open() -> Tray needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let children = Vec.new_linear<std.sys.IoChild>()
+    if tray_command() is .Some(command) {
+        let result = try std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })
+        if move result is .Ok(child) { children.push_linear(move child) }
+    }
+    Tray { children }
+}
+
+pub fn Tray.available(t: Tray) -> bool { !t.children.is_empty() }
+
+pub fn Tray.close(move t: Tray) needs { std.sys.Process } {
+    let Tray { children, pending: _ } = move t
+    children.drain_with { move child => child.abort() }
+}
+
+pub fn Tray.poll(mut t: Tray) -> Vec<str> needs { std.sys.Process } {
+    if t.children.is_empty() { return [] }
+    let bytes = std.bytes.Bytes.new()
+    let count = t.children[0].read_stdout_within(mut bytes, 1000000) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return [],
+        std.sys.IoError { .. } => 0,
+    }
+    if count == 0 {
+        let children = std.mem.replace(mut t.children, Vec.new_linear<std.sys.IoChild>())
+        children.drain_with { move child => child.abort() }
+        return ["open"]
+    }
+    t.pending.push(bytes.to_str() ?? "")
+    if t.pending.len() > 4096 { t.pending = "" }
+    let messages: Vec<str> = []
+    while (try t.pending.find("\n")) is .Ok(at) {
+        messages.push(t.pending[0..at].trim())
+        t.pending = t.pending[at + 1..t.pending.len()].clone()
+    }
+    messages
+}

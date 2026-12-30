@@ -1,0 +1,38 @@
+Package {
+    name: "phrasehook"
+    version: "0.2.0"
+    entry: "phrasehook.main"
+    src: "src"
+    windows: Windows {
+        icon: "assets/brand/icons/phrasehook.ico"
+        product: "phrasehook"
+        description: "phrasehook wake word engine"
+        company: "Alex Spinu"
+        copyright: "Licensed under MIT OR Apache-2.0"
+    }
+    ffi: Ffi {
+        symbols: ["@indirect", "CoInitializeEx", "CoUninitialize", "CoCreateInstance", "CoTaskMemFree",
+            "PropVariantClear", "CloseHandle", "GetLastError", "OpenProcessToken", "GetTokenInformation",
+            "ConvertSidToStringSidW", "LocalFree", "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            "CreateNamedPipeW", "ConnectNamedPipe", "DisconnectNamedPipe", "SetNamedPipeHandleState",
+            "GetNamedPipeServerProcessId", "OpenProcess", "GetProcAddress", "GetModuleHandleW", "RegGetValueW",
+            "CreateMutexW", "ReleaseMutex", "CreateEventW", "SetEvent", "ResetEvent", "WaitForSingleObject",
+            "CommandLineToArgvW"]
+        windows: Link { libs: ["ole32", "advapi32", "shell32"] }
+    }
+    deps: [
+        Dep { name: "onnxrt" }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "audio", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

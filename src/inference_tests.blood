@@ -1,0 +1,30 @@
+namespace phrasehook
+
+test "real Zipformer detects light up using Blood inference" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(dir) = std.sys.Env.var("PHRASEHOOK_TEST_MODELS") else {
+            std.test.skip("Set PHRASEHOOK_TEST_MODELS to run real-model inference")
+            return
+        }
+        let cfg = parse_config(r#"{"vad":{"enabled":false},"phrases":[{"phrase":"Light up"},{"phrase":"Lovely child"},{"phrase":"Forever"}]}"#, true)?
+        let files = resolve_model(dir, "int8")?
+        let tokenizer = files.load_tokenizer()?
+        let phrases = cfg.expand()?
+        let (keywords, warnings) = tokenizer.compile(phrases)
+        assert(warnings.is_empty())
+        let s = Spotter.open(files, cfg.engine, keywords, phrases, tokenizer)?
+        let wav = audio.decode_wav_mono(std.sys.Fs.read("$dir/test_wavs/0.wav")?)?
+        assert(wav.sample_rate == 16000)
+        let hits: Vec<u64> = []
+        let at: u64 = 0
+        while at < wav.samples.len() {
+            let end = std.num.min(at + 1024, wav.samples.len())
+            for hit in s.accept(wav.samples.view_of()[at..end], keywords, phrases)? { hits.push(hit) }
+            at = end
+        }
+        let tail: Vec<f32> = Vec.filled(11000, 0.0)
+        for hit in s.accept(tail, keywords, phrases)? { hits.push(hit) }
+        let expected: Vec<u64> = [0]
+        assert(hits == expected)
+    }
+}

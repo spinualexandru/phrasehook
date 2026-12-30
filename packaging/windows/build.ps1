@@ -5,7 +5,7 @@
 #                                                            windowless launcher), the licenses,
 #                                                            README
 #
-# Needs the MSVC build tools that rustup asks for, and Inno Setup 6.3 or later for the installer
+# Needs Blood, Clang, the MSVC build tools and Windows SDK, and Inno Setup 6.3 or later for the installer
 # (on PATH, in $env:ISCC, or installed where its installer puts it). -InstallInnoSetup fetches
 # the pinned version into target/tools first if none is found; -NoInstaller skips it. Run it on
 # x86_64 or ARM64 Windows; CI runs it on both.
@@ -17,7 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
-$version = (Select-String -Path "$root/Cargo.toml" -Pattern '^version = "(.*)"$' |
+$version = (Select-String -Path "$root/package.blood" -Pattern '^\s*version: "(.*)"$' |
     Select-Object -First 1).Matches[0].Groups[1].Value
 $arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
     'X64' { 'x86_64' }
@@ -25,7 +25,7 @@ $arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitect
     default { throw "build.ps1: no Windows build for $_" }
 }
 $target = "$arch-pc-windows-msvc"
-$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "$root/target" }
+$bin = "$root/target/blood"
 
 # Inno Setup, fetched by -InstallInnoSetup: pinned, and checked before it runs.
 $innoVersion = '7.1.1'
@@ -67,13 +67,31 @@ function Install-InnoSetup {
 
 Push-Location $root
 try {
-    cargo build --release --locked --target $target -p phrasehook -p phrasehookw
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+    python tools/setup.py
+    if ($LASTEXITCODE -ne 0) { throw "Runtime setup failed" }
+    New-Item -ItemType Directory -Force $bin | Out-Null
+    $bloodTarget = if ($arch -eq 'aarch64') { 'windows-arm64' } else { 'windows-x64' }
+    blood build --target $bloodTarget -o "$bin/phrasehook.exe"
+    if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
+    Copy-Item "$bin/phrasehook.exe" "$bin/phrasehookw.exe" -Force
+    # The same Blood entry point dispatches on its executable name. Mark the
+    # launcher's PE OptionalHeader.Subsystem as WINDOWS_GUI (2), keeping the CLI
+    # binary WINDOWS_CUI (3).
+    $stream = [IO.File]::Open("$bin/phrasehookw.exe", 'Open', 'ReadWrite')
+    try {
+        $reader = [IO.BinaryReader]::new($stream)
+        $stream.Position = 0x3c
+        $pe = $reader.ReadInt32()
+        $stream.Position = $pe
+        if ($reader.ReadUInt32() -ne 0x00004550) { throw 'Invalid PE signature' }
+        $stream.Position = $pe + 24 + 68
+        $stream.WriteByte(2)
+        $stream.WriteByte(0)
+    } finally { $stream.Dispose() }
 } finally {
     Pop-Location
 }
 
-$bin = "$targetDir/$target/release"
 & "$bin/phrasehook.exe" --version
 if ($LASTEXITCODE -ne 0) { throw "phrasehook.exe --version failed ($LASTEXITCODE)" }
 
@@ -83,7 +101,8 @@ $stage = "$out/$name"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item "$bin/phrasehook.exe", "$bin/phrasehookw.exe" $stage
-Copy-Item "$root/LICENSE-MIT", "$root/LICENSE-APACHE", "$root/README.md" $stage
+Copy-Item "$root/LICENSE-MIT", "$root/LICENSE-APACHE", "$root/README.md", "$root/THIRD_PARTY.md" $stage
+Copy-Item -Recurse "$root/third-party" $stage
 Compress-Archive -Path $stage -DestinationPath "$out/$name.zip" -Force
 Remove-Item -Recurse -Force $stage
 Write-Host "Built $out/$name.zip"

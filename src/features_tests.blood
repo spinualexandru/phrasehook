@@ -1,0 +1,42 @@
+namespace phrasehook
+
+test "features are independent of microphone chunk boundaries" {
+    let samples: Vec<f32> = [(i.to_f32() * 0.031).sin() * 0.2 for i in 0..16000]
+    let whole = Features.new()
+    let expected = whole.accept(samples)
+    let streamed = Features.new()
+    let got: Vec<f32> = []
+    let at: u64 = 0
+    while at < samples.len() {
+        let end = std.num.min(at + 137, samples.len())
+        let row = streamed.accept(samples.view_of()[at..end])
+        for x in row { got.push(x) }
+        at = end
+    }
+    assert(expected == got)
+    assert(got.len() == 99 * 80)
+    assert(streamed.samples.len() < 400)
+    let silent = Features.new()
+    let silence: Vec<f32> = Vec.filled(1600, 0.0)
+    let values = silent.accept(silence)
+    for v in values { assert((v - (-15.942385)).abs() < 0.0001) }
+}
+
+test "context graph supports overlapping keywords and score rollback" {
+    let p = Phrases {
+        variants: [
+            Variant { id: "kw0", spoken: "a b", trigger: 0, boost: 1.5, threshold: 0.25 },
+            Variant { id: "kw1", spoken: "b c", trigger: 1, boost: 1.5, threshold: 0.25 },
+        ],
+    }
+    let g = ContextGraph.new([Keyword { variant: 0, ids: [1, 2] }, Keyword { variant: 1, ids: [2, 3] }], p)
+    let (a, score) = g.step(0, 1)
+    assert(score == 1.5)
+    let (ab, _) = g.step(a, 2)
+    assert(g.matched(ab) == .Some((0, 2)))
+    let (bc, _) = g.step(ab, 3)
+    assert(g.matched(bc) == .Some((1, 2)))
+    let (root, rollback) = g.step(a, 9)
+    assert(root == 0)
+    assert(rollback == -1.5)
+}

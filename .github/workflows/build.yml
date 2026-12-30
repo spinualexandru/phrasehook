@@ -7,12 +7,19 @@ on:
   pull_request:
     paths:
       - "packaging/**"
-      - "crates/phrasehookw/**"
-      - "build.rs"
-      - "assets/brand/icons/phrasehook.ico"
+      - "src/**/*.blood"
+      - "tests/**"
+      - "tools/**"
+      - "vendor/onnxrt.rev"
+      - "third-party/**"
+      - "THIRD_PARTY.md"
+      - "package.blood"
+      - "package.lock"
+      - "workspace.blood"
+      - "blood-lint.json"
+      - "assets/brand/**"
       - ".github/workflows/build.yml"
       - ".github/workflows/release.yml"
-      - "Cargo.lock"
   workflow_dispatch:
   workflow_call:
     secrets:
@@ -38,16 +45,20 @@ jobs:
       - name: Install build tools
         run: |
           packaging/setup-ubuntu.sh
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: dist-${{ matrix.arch }}
-      # The cached build script can point at native libraries pruned from target/.
-      # Sherpa also treats an empty lib directory as a complete extraction.
-      - name: Refresh Sherpa native libraries
+          apt-get install -y --no-install-recommends xvfb xauth x11-utils libvulkan1 mesa-vulkan-drivers fonts-dejavu-core
+          echo "BLOOD_CC=clang-21" >> "$GITHUB_ENV"
+      - name: Check and test Blood
         run: |
-          cargo clean --locked --release -p sherpa-onnx-sys
-          rm -rf target/sherpa-onnx-prebuilt
+          python3 tools/setup.py
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test --engine native --timeout 1200
+          mkdir -p target/blood
+          blood build -o target/blood/phrasehook
+          python3 tools/smoke.py target/blood/phrasehook
+          python3 tools/smoke-service.py target/blood/phrasehook
+          xvfb-run -a -s '-screen 0 1600x1000x24 -dpi 96' python3 tools/smoke-gui.py target/blood/phrasehook
       - name: Import the signing key
         env:
           GPG_KEY: ${{ secrets.APPIMAGE_GPG_KEY }}
@@ -60,6 +71,7 @@ jobs:
         run: |
           export UPDATE_INFORMATION="gh-releases-zsync|${GITHUB_REPOSITORY%%/*}|${GITHUB_REPOSITORY#*/}|latest|phrasehook-*-${{ matrix.arch }}.AppImage.zsync"
           packaging/build.sh
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a -s '-screen 0 1600x1000x24 -dpi 96' python3 tools/smoke-gui.py target/dist/*.AppImage
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.arch }}
@@ -84,19 +96,46 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust
+      - name: Install Blood
         run: |
-          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-            $target = "${{ matrix.arch }}-pc-windows-msvc"
-            Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$target/rustup-init.exe" -OutFile rustup-init.exe
-            ./rustup-init.exe -y --profile minimal --default-toolchain stable
-            "$env:USERPROFILE\.cargo\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          $version = '0.0.28'
+          $name = "blood-$version-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$version"
+          Invoke-WebRequest "$base/$name" -OutFile "$env:RUNNER_TEMP/$name"
+          Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile "$env:RUNNER_TEMP/SHA256SUMS.txt"
+          $line = Get-Content "$env:RUNNER_TEMP/SHA256SUMS.txt" | Where-Object { $_ -match "  $([regex]::Escape($name))$" }
+          if (-not $line) { throw 'Missing compiler checksum' }
+          $expected = ($line -split '\s+')[0]
+          if ((Get-FileHash "$env:RUNNER_TEMP/$name" -Algorithm SHA256).Hash -ne $expected) { throw 'Compiler checksum mismatch' }
+          Expand-Archive "$env:RUNNER_TEMP/$name" "$env:RUNNER_TEMP/blood"
+          $compiler = Get-ChildItem "$env:RUNNER_TEMP/blood" -Recurse -Filter blood.exe | Select-Object -First 1
+          $compiler.DirectoryName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Configure Windows SDK
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC C++ Build Tools were not found' }
+          $arch = if ('${{ matrix.arch }}' -eq 'aarch64') { 'arm64' } else { 'x64' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $settings = & cmd.exe /d /s /c "`"$devcmd`" -no_logo -arch=$arch -host_arch=x64 && set"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the Windows SDK' }
+          foreach ($line in $settings) {
+            if ($line -match '^(INCLUDE|LIB|LIBPATH|PATH)=(.*)$') {
+              "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+            }
           }
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: dist-windows-${{ matrix.arch }}
       - name: Test
-        run: cargo test --workspace --locked
+        run: |
+          python tools/setup.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test --engine native --timeout 1200
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build
         # Fetches the pinned, checksummed Inno Setup for the installer.
         run: packaging/windows/build.ps1 -InstallInnoSetup
@@ -108,6 +147,8 @@ jobs:
           & $exe.FullName --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $exe.FullName --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/smoke-windows-service.py $exe.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check installer PATH and startup handling
         run: |

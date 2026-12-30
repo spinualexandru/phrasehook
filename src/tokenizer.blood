@@ -1,0 +1,227 @@
+namespace phrasehook
+
+pub struct Piece {
+    pub text: str = ""
+    pub score: f32 = 0.0
+    pub kind: u64 = 1
+}
+
+pub struct SentencePiece {
+    pub pieces: Vec<Piece> = []
+    priv index: Map<str, u64> = Map.new()
+    priv prefix: bool = true
+    priv suffix: bool = false
+    priv min_score: f32 = 0.0
+    priv max_score: f32 = 0.0
+    priv max_bytes: u64 = 1
+}
+
+pub fn SentencePiece.parse(bytes: [u8]) -> SentencePiece fails { Error } {
+    SentencePiece.decode(bytes) catch {
+        proto.Error { at, fault } => fail Error { message: "Invalid SentencePiece protobuf at $at: $fault" },
+        _ => ?,
+    }
+}
+
+priv fn SentencePiece.decode(bytes: [u8]) -> SentencePiece fails { proto.Error, Error } {
+    let m = SentencePiece {}
+    let r = proto.Reader.new(bytes, proto.Options {})?
+    while r.next(bytes)? is .Some(field) {
+        if field.number() == 1 {
+            let child = r.child(bytes, field)?
+            let p = Piece {}
+            while child.next(bytes)? is .Some(f) {
+                match f.number() {
+                    1 => p.text = child.string(bytes, f)?,
+                    2 => p.score = child.float(bytes, f)?,
+                    3 => p.kind = child.uint64(bytes, f)?,
+                    _ => {},
+                }
+            }
+            m.pieces.push(move p)
+        } else if field.number() == 2 || field.number() == 3 {
+            let child = r.child(bytes, field)?
+            while child.next(bytes)? is .Some(f) {
+                if field.number() == 2 {
+                    if f.number() == 3 && child.uint64(bytes, f)? != 1 {
+                        fail Error { message: "Only unigram SentencePiece models are supported" }
+                    }
+                    if f.number() == 24 { m.suffix = child.bool(bytes, f)? }
+                } else if f.number() == 3 { m.prefix = child.bool(bytes, f)? }
+            }
+        }
+    }
+    if m.pieces.is_empty() { fail Error { message: "SentencePiece model contains no pieces" } }
+    for i in 0..m.pieces.len() {
+        let p = m.pieces[i]
+        if p.kind == 1 {
+            m.min_score = std.num.min(m.min_score, p.score)
+            m.max_score = std.num.max(m.max_score, p.score)
+        }
+        if p.kind == 1 || p.kind == 4 {
+            if !m.index.contains(p.text) { m.index.insert(p.text.clone(), i) }
+            m.max_bytes = std.num.max(m.max_bytes, p.text.len())
+        }
+    }
+    m
+}
+
+@derive(Copy)
+priv struct Segment {
+    pub score: f32 = 0.0
+    pub start: u64 = 0
+    pub known: bool = false
+    pub set: bool = false
+}
+
+pub fn SentencePiece.encode(m: SentencePiece, text: str) -> Vec<str> {
+    let normalized = std.text.join(text.split_whitespace(), "▁")
+    if normalized.is_empty() { return [] }
+    if m.prefix { normalized = if m.suffix { "${normalized}▁" } else { "▁$normalized" } }
+    let n = normalized.len()
+    let best = Vec.filled(n + 1, Segment {})
+    let boundaries: Vec<u64> = []
+    for i in 0..=n { if normalized.is_char_boundary(i) { boundaries.push(i) } }
+    for bi in 0..boundaries.len() - 1 {
+        let start = boundaries[bi]
+        let char_end = boundaries[bi + 1]
+        let score = best[start].score
+        let single = false
+        for ei in bi + 1..boundaries.len() {
+            let end = boundaries[ei]
+            if end - start > m.max_bytes { break }
+            let .Some(id) = m.index.lookup(normalized[start..end]) else { continue }
+            let p = m.pieces[id]
+            let candidate = if p.kind == 4 {
+                ((end - start).to_f32() * m.max_score).to_f64() - 0.1 + score.to_f64()
+            } else { (score + p.score).to_f64() }
+            if !best[end].set || candidate > best[end].score.to_f64() {
+                best[end] = Segment { score: candidate.to_f32(), start, known: true, set: true }
+            }
+            if end == char_end { single = true }
+        }
+        if !single {
+            let candidate = score + m.min_score - 10.0
+            if !best[char_end].set || candidate > best[char_end].score {
+                best[char_end] = Segment { score: candidate, start, set: true }
+            }
+        }
+    }
+    let spans: Vec<(str, bool)> = []
+    let end = n
+    while end > 0 {
+        let node = best[end]
+        spans.push((normalized[node.start..end].clone(), node.known))
+        end = node.start
+    }
+    let out: Vec<str> = []
+    let unknown = false
+    let i = spans.len()
+    while i > 0 {
+        i -= 1
+        let (surface, known) = spans[i]
+        if !known && unknown { out[out.len() - 1].push(surface) }
+        else { out.push(surface.clone()) }
+        unknown = !known
+    }
+    out
+}
+
+priv fn normalize_phrase(text: str, upper: bool, apostrophe: bool) -> str {
+    let out = ""
+    let pending_space = false
+    for ch in nfkc(text).chars() {
+        let c: u32 = ch
+        if c == 0x2018 || c == 0x2019 || c == 96 || c == 39 {
+            if apostrophe {
+                if pending_space && !out.is_empty() { out.push(" ") }
+                out.push("'")
+                pending_space = false
+            } else { pending_space = true }
+        } else if c != 95 && regex.is_word_scalar(c) {
+            if pending_space && !out.is_empty() { out.push(" ") }
+            push_cased(mut out, ch, upper)
+            pending_space = false
+        } else { pending_space = true }
+    }
+    out
+}
+
+pub struct Tokenizer {
+    pub tokens: Map<str, i64> = Map.new()
+    pub pieces: Option<SentencePiece> = .None
+    pub lexicon: Map<str, Vec<str>> = Map.new()
+    pub upper: bool = true
+    pub apostrophe: bool = false
+}
+
+pub fn Tokenizer.from_text(tokens: str) -> Tokenizer fails { Error } {
+    let t = Tokenizer {}
+    let upper: u64 = 0
+    let lower: u64 = 0
+    for line in tokens.lines() {
+        let parts = line.trim().split_whitespace()
+        if parts.len() != 2 { continue }
+        let id = std.num.parse_i64(parts[1]) catch { _ => fail Error { message: "Invalid token id: $line" } }
+        t.tokens.insert(parts[0].clone(), id)
+        let word = parts[0].replace("▁", "")
+        if !word.is_empty() {
+            if word == std.text.ascii_upper_str(word) { upper += 1 }
+            if word == std.text.ascii_lower_str(word) { lower += 1 }
+        }
+    }
+    if t.tokens.is_empty() { fail Error { message: "Empty token vocabulary" } }
+    t.upper = upper >= lower
+    t.apostrophe = t.tokens.contains("'")
+    t
+}
+
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<i64> fails { Error } {
+    let normalized = normalize_phrase(text, t.upper, t.apostrophe)
+    if normalized.is_empty() { fail Error { message: "Phrase is empty after normalization: $text" } }
+    let pieces: Vec<str> = []
+    if t.pieces is .Some(sp) {
+        pieces = sp.encode(normalized)
+        let missing = false
+        for piece in pieces { if !t.tokens.contains(piece) { missing = true } }
+        if missing { pieces = sp.encode(normalize_phrase(text, t.upper, false)) }
+    } else {
+        for word in normalized.split_whitespace() {
+            let .Some(phones) = t.lexicon.get_view(std.text.upper(word)) else {
+                fail Error { message: "'$word' is not in this model's lexicon; use gigaspeech-en for arbitrary names" }
+            }
+            for phone in phones { pieces.push(phone.clone()) }
+        }
+    }
+    let ids: Vec<i64> = []
+    for piece in pieces {
+        let .Some(id) = t.tokens.lookup(piece) else { fail Error { message: "Unknown token '$piece' in '$text'" } }
+        ids.push(id)
+    }
+    if ids.is_empty() { fail Error { message: "No acoustic tokens for '$text'" } }
+    ids
+}
+
+pub struct Keyword {
+    pub variant: u64
+    pub ids: Vec<i64>
+}
+
+pub fn Tokenizer.compile(t: Tokenizer, phrases: Phrases) -> (Vec<Keyword>, Vec<str>) {
+    let keywords: Vec<Keyword> = []
+    let warnings: Vec<str> = []
+    let seen: std.Set<Vec<i64>> = std.Set.new()
+    for i in 0..phrases.variants.len() {
+        let v = phrases.variants[i]
+        let ids = t.encode(v.spoken) catch { Error { message } => {
+            warnings.push("Skipping '${v.spoken}': $message")
+            continue
+        } }
+        if !seen.insert(ids.clone()) {
+            warnings.push("Duplicate acoustic tokens for '${v.spoken}'; keeping the first phrase")
+            continue
+        }
+        keywords.push(Keyword { variant: i, ids })
+    }
+    (move keywords, move warnings)
+}

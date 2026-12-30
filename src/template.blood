@@ -1,0 +1,64 @@
+namespace phrasehook
+
+priv fn template_key_valid(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+pub fn template_keys(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let begin = text.find_from("{{", at) catch { NotFound => break }
+        let end = text.find_from("}}", begin + 2) catch { NotFound => break }
+        let key = text[begin + 2..end].trim()
+        if template_key_valid(key) { out.push(move key) }
+        at = end + 2
+    }
+    out
+}
+
+pub fn render_template(text: str, vars: Map<str, str>, windows: bool) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let begin = text.find_from("{{", at) catch { NotFound => break }
+        let end = text.find_from("}}", begin + 2) catch { NotFound => break }
+        out.push(text[at..begin])
+        let expression = text[begin + 2..end].clone()
+        let parts = expression.split("|")
+        let key = parts[0].trim()
+        let value: Option<str> = if template_key_valid(key) && parts.len() <= 2 { vars.lookup(key) } else { .None }
+        if value is .Some(v) {
+            let filter = if parts.len() == 2 { parts[1].trim() } else { "" }
+            out.push(match filter {
+                "upper" => std.text.upper(v),
+                "lower" => std.text.lower(v),
+                "shell" => if windows { "'${v.replace("'", "''")}'" } else { std.os.shell_quote(v) },
+                _ => v,
+            })
+        } else { out.push(text[begin..end + 2]) }
+        at = end + 2
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+pub fn render_json(value: std.json.Value, ctx: Map<str, str>, windows: bool) -> std.json.Value {
+    match value {
+        .Str(text) => .Str(render_template(text, ctx, windows)),
+        .List(items) => {
+            let rendered: Vec<std.json.Value> = [render_json(item, ctx, windows) for item in items.view_of()]
+            .List(move rendered.items)
+        },
+        .Object { keys, values } => {
+            let rendered: Vec<std.json.Value> = [render_json(item, ctx, windows) for item in values.view_of()]
+            .Object { keys: keys.clone(), values: move rendered.items }
+        },
+        _ => value.clone(),
+    }
+}

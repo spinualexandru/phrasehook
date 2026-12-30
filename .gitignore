@@ -1,5 +1,8 @@
-# Rust build output
+# Build and test output
 /target
+/build
+/.blood
+/tools/__pycache__/
 
 # IDE
 .idea

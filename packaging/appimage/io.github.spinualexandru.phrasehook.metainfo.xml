@@ -14,7 +14,7 @@
     <p>
       phrasehook is a fully local, open-vocabulary wake word daemon. Write the phrases your
       computer should answer to, and the commands, notifications, sounds and webhooks each one
-      runs. There is no model to train and nothing leaves your machine.
+      runs. Speech recognition runs on your computer and requires no training.
     </p>
     <p>Features:</p>
     <ul>
@@ -24,7 +24,7 @@
       <li>Hot reload of the config file, and a command line for scripting</li>
     </ul>
     <p>
-      It captures audio with pw-cat (PipeWire) or parec (PulseAudio), and runs in the background
+      It captures audio with pw-cat (PipeWire), parec (PulseAudio) or arecord (ALSA), and runs in the background
       as a systemd user service.
     </p>
   </description>
@@ -50,6 +50,9 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-30">
+      <description><p>Blood-native inference, daemon, and desktop settings.</p></description>
+    </release>
     <release version="0.1.2" date="2026-12-21"/>
     <release version="0.1.1" date="2026-12-20"/>
     <release version="0.1.0" date="2026-12-07"/>

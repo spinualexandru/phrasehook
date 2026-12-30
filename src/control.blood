@@ -1,0 +1,349 @@
+namespace phrasehook
+
+@derive(Copy)
+pub struct AlreadyRunning {}
+
+@derive(std.Json, Eq)
+pub struct LastDetection {
+    pub phrase: str
+    pub matched: str
+    pub name: str
+    pub timestamp: f64
+}
+
+@derive(std.Json)
+pub struct Status {
+    pub ok: bool = true
+    pub paused: bool = false
+    pub message: str = ""
+    pub error: str = ""
+    pub pid: u32 = 0
+    pub uptime_seconds: f64 = 0.0
+    pub config_path: str = ""
+    pub model: str = ""
+    pub vad_enabled: bool = false
+    pub audio_backend: str = ""
+    pub audio_device: str = ""
+    pub triggers: u64 = 0
+    pub variants: u64 = 0
+    pub detections_total: u64 = 0
+    pub last_detection: Option<LastDetection> = .None
+}
+
+@derive(std.Json)
+pub struct ControlRequest { pub command: str }
+
+// Keep ordinary control calls short. An explicit reload can include both model downloads.
+pub const CONTROL_TIMEOUT_NS: u64 = 2000000000
+pub const RELOAD_TIMEOUT_NS: u64 = 1250000000000
+
+pub struct ControlState {
+    pub status: Status = Status {}
+    pub stop: bool = false
+    pub reload: bool = false
+    pub reset: bool = false
+    // Each batch waits for the build started after its requests were received.
+    pub issued: u64 = 0
+    pub completed: u64 = 0
+    pub reload_reply: str = ""
+}
+
+/// None means the caller must wait for the next reload result.
+pub fn ControlState.reply(mut c: ControlState, text: str) -> Option<Status> {
+    let request: ControlRequest = std.json.decode(text) catch {
+        std.json.Bad { .. } => return .Some(Status { ok: false, error: "Invalid request; expected a JSON command" }),
+    }
+    let reply = c.status.clone()
+    // During startup, report that we aren't ready yet. Stop is still actionable.
+    if !reply.ok && request.command != "stop" { return .Some(move reply) }
+    match request.command {
+        "status" => {},
+        "pause" | "resume" | "toggle" => {
+            let paused = if request.command == "toggle" { !c.status.paused } else { request.command == "pause" }
+            if c.status.paused != paused { c.reset = true }
+            c.status.paused = paused
+            reply.paused = paused
+        },
+        "reload" => {
+            c.reload = true
+            return .None
+        },
+        "stop" => {
+            c.stop = true
+            reply.ok = true
+            reply.error = ""
+            reply.message = "Stopping"
+        },
+        _ => { reply.ok = false
+            reply.error = "Unknown command: ${request.command}" },
+    }
+    .Some(move reply)
+}
+
+pub fn ControlState.begin_reload(mut c: ControlState) {
+    c.issued += 1
+    c.reload = false
+}
+
+pub fn ControlState.finish_reload(mut c: ControlState, error: str) -> str {
+    let reply = c.status.clone()
+    if error.is_empty() {
+        reply.message = "Configuration reloaded (${reply.triggers} triggers, ${reply.variants} acoustic variants)"
+    } else {
+        reply.ok = false
+        reply.error = error.clone()
+        reply.message = "Configuration reload failed; previous configuration is still active: $error"
+    }
+    c.completed = c.issued
+    c.reload_reply = std.json.encode(reply)
+    reply.message
+}
+
+/// One newline-delimited request and reply, shared by Unix sockets and Windows pipes.
+pub struct ControlExchange {
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub sent: u64 = 0
+    pub deadline: u64 = 0
+    pub waiting: u64 = 0
+    pub stopping: bool = false
+}
+
+pub fn ControlExchange.reading(p: ControlExchange) -> bool {
+    p.waiting == 0 && p.tx.is_empty()
+}
+
+/// Returns false when a peer runs out of time or exceeds the input limit.
+pub fn ControlExchange.advance(mut p: ControlExchange, mut state: ControlState, now: u64) -> bool {
+    if now >= p.deadline { return false }
+    if !p.tx.is_empty() { return true }
+    if p.waiting != 0 {
+        if state.completed < p.waiting { return true }
+        p.waiting = 0
+        p.tx.push_str(state.reload_reply)
+    } else {
+        let end = std.bytes.find_byte(p.rx.view_of(), 0, p.rx.len(), 10)
+        if end >= p.rx.len() { return p.rx.len() < 4096 }
+        let text = std.bytes.to_str(p.rx.view_of()[0..end]) ?? ""
+        let stopping = state.stop
+        let .Some(reply) = state.reply(text.trim()) else {
+            p.waiting = state.issued + 1
+            p.deadline = now + RELOAD_TIMEOUT_NS
+            return true
+        }
+        p.stopping = !stopping && state.stop
+        p.tx.push_str(std.json.encode(reply))
+    }
+    p.tx.push_byte(10)
+    p.deadline = now + CONTROL_TIMEOUT_NS
+    true
+}
+
+pub fn control_path() -> str needs { std.sys.Env } { std.path.join(runtime_dir(), "control.sock") }
+
+priv fn unix_connect_now(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    std.os.unix_connect_nonblocking(path) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+}
+
+pub fn send_control_at(path: str, command: str, timeout_ns: u64) -> Status
+    needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.os.Libc, WinApi, WinCalls, std.Unsafe }
+    fails { Error, std.sys.IoError } {
+    if std.os.target() is .Windows { return windows_send_control(command, timeout_ns)? }
+    let start = std.sys.Clock.now()
+    let connections = Vec.new_linear<std.os.Fd>()
+    defer { connections.drain_with { move fd => std.sys.Net.close_quiet(move fd) } }
+    loop {
+        if std.sys.Clock.now() - start >= timeout_ns { fail Error { message: "Timed out connecting to daemon" } }
+        let fd = unix_connect_now(path) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+                continue
+            },
+            e => fail e,
+        }
+        connections.push_linear(move fd)
+        break
+    }
+    if std.sys.Unix.peer(connections[0])?.uid() != (std.os.current_euid() ?? 0) {
+        fail Error { message: "The control socket belongs to another user" }
+    }
+    let request = std.bytes.Bytes.new()
+    request.push_str(std.json.encode(ControlRequest { command: command.clone() }))
+    request.push_byte(10)
+    let sent: u64 = 0
+    let response = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Clock.now() - start >= timeout_ns { fail Error { message: "Timed out waiting for daemon response" } }
+        if sent < request.len() {
+            sent += std.sys.Net.send_from(connections[0], request, sent) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                e => fail e,
+            }
+        } else {
+            let n = std.sys.Net.recv_upto(connections[0], mut response, 65536 - response.len()) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+                    continue
+                },
+                e => fail e,
+            }
+            let complete = false
+            for b in response.view_of() { if b == 10 { complete = true } }
+            if complete || n == 0 {
+                let text = response.to_str() catch { _ => fail Error { message: "Non-UTF8 daemon response" } }
+                return std.json.decode(text.trim()) catch { _ => fail Error { message: "Invalid daemon response" } }
+            }
+            if response.len() >= 65536 { fail Error { message: "Daemon response exceeded 64 KiB" } }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+    }
+}
+
+pub fn send_control(command: str) -> Status
+    needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Unix, std.os.Libc, WinApi, WinCalls, std.Unsafe }
+    fails { Error, std.sys.IoError } {
+    send_control_at(control_path(), command, if command == "reload" { RELOAD_TIMEOUT_NS } else { CONTROL_TIMEOUT_NS })?
+}
+
+priv struct ControlPeer {
+    pub fd: std.os.Fd
+    pub io: ControlExchange
+}
+
+pub struct UnixControlServer {
+    priv listener: std.os.Fd
+    priv lock: std.os.Fd
+    priv path: str
+    priv identity: std.sys.Stat
+    priv clients: Vec<ControlPeer>
+}
+
+pub fn UnixControlServer.open() -> UnixControlServer
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Stdio }
+    fails { Error, AlreadyRunning, std.sys.IoError } {
+    let dir = private_runtime_dir()?
+    let lock = std.sys.Fs.open(std.path.join(dir, "daemon.lock"), .ReadWriteCreateNoFollow)?
+    errdefer { std.sys.Fs.close_quiet(move lock) }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail AlreadyRunning {},
+        e => fail e,
+    }
+    let path = control_path()
+    if std.sys.Fs.exists(path)? {
+        let old = std.sys.Fs.stat(path)?
+        if old.kind != .Other { fail Error { message: "Refusing to replace non-socket control path: $path" } }
+        let live = try unix_connect_now(path)
+        match move live {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd)
+                fail AlreadyRunning {} },
+            .Err(e) => {
+                if e.kind != .Other(std.os.ECONNREFUSED) { fail e }
+            },
+        }
+        std.sys.Fs.remove(path)?
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 16, 0o600)?
+    errdefer { std.sys.Net.close_quiet(move listener)
+        std.sys.Fs.remove(path) catch { e => std.sys.Stdio.eprintln("Could not remove control socket: ${e.kind}") } }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let identity = std.sys.Fs.stat(path)?
+    UnixControlServer { listener, lock, path, identity, clients: Vec.new_linear<ControlPeer>() }
+}
+
+pub fn UnixControlServer.close(move s: UnixControlServer) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let UnixControlServer { listener, lock, path, identity, clients } = move s
+    clients.drain_with { move peer =>
+        let ControlPeer { fd, io: _ } = move peer
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sys.Net.close_quiet(move listener)
+    let current = try std.sys.Fs.stat(path)
+    if current is .Ok(stat) {
+        if stat.inode == identity.inode && stat.dev == identity.dev {
+            std.sys.Fs.remove(path) catch { e => std.sys.Stdio.eprintln("Could not remove control socket: ${e.kind}") }
+        }
+    }
+    std.sys.Fs.close_quiet(move lock)
+}
+
+pub fn UnixControlServer.tick(mut s: UnixControlServer, mut state: ControlState)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    for _ in 0..16 {
+        if s.clients.len() >= 32 { break }
+        let fd = std.sys.Net.accept_nonblocking(s.listener) catch { std.sys.IoError { .. } => break }
+        let uid = std.sys.Unix.peer(fd) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd)
+            continue } }
+        if uid.uid() != (std.os.current_euid() ?? 0) { std.sys.Net.close_quiet(move fd)
+            continue }
+        s.clients.push_linear(ControlPeer { fd, io: ControlExchange { deadline: std.sys.Clock.now() + CONTROL_TIMEOUT_NS } })
+    }
+    let keep = Vec.new_linear<ControlPeer>()
+    while !s.clients.is_empty() {
+        let peer = s.clients.pop_linear() catch { NotFound {} => break }
+        let alive = control_peer_tick(mut peer, mut state) ?? false
+        if alive { keep.push_linear(move peer) }
+        else {
+            let ControlPeer { fd, io: _ } = move peer
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    s.clients.drain_with { move peer =>
+        let ControlPeer { fd, io: _ } = move peer
+        std.sys.Net.close_quiet(move fd)
+    }
+    s.clients = move keep
+}
+
+pub enum ControlServer {
+    Unix(UnixControlServer)
+    Windows(WinPipeServer)
+}
+
+pub fn ControlServer.open() -> ControlServer
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Stdio, WinApi, WinCalls, std.Unsafe }
+    fails { Error, AlreadyRunning, std.sys.IoError } {
+    if std.os.target() is .Windows { .Windows(WinPipeServer.open()?) }
+    else { .Unix(UnixControlServer.open()?) }
+}
+
+pub fn ControlServer.close(move s: ControlServer) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, WinApi } {
+    match move s {
+        .Unix(server) => server.close(),
+        .Windows(server) => { if std.os.target() is .Windows { server.close() } },
+    }
+}
+
+pub fn ControlServer.tick(mut s: ControlServer, mut state: ControlState)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, WinApi, WinCalls, std.Unsafe } {
+    s = match move s {
+        .Unix(server) => { server.tick(mut state)
+            .Unix(move server) },
+        .Windows(server) => {
+            if std.os.target() is .Windows { server.tick(mut state) }
+            .Windows(move server)
+        },
+    }
+}
+
+priv fn control_peer_tick(mut peer: ControlPeer, mut state: ControlState) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= peer.io.deadline { return false }
+    if peer.io.reading() {
+        let remaining = 4096 - peer.io.rx.len()
+        let n = std.sys.Net.recv_upto(peer.fd, mut peer.io.rx, remaining) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true,
+            e => fail e,
+        }
+        if n == 0 { return false }
+    }
+    if !peer.io.advance(mut state, now) { return false }
+    if !peer.io.tx.is_empty() {
+        peer.io.sent += std.sys.Net.send_from(peer.fd, peer.io.tx, peer.io.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            e => fail e,
+        }
+        if peer.io.sent == peer.io.tx.len() { return false }
+    }
+    true
+}

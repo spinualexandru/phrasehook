@@ -1,0 +1,268 @@
+namespace phrasehook
+
+pub struct RunOptions {
+    pub config: str
+    pub dry_run: bool = false
+    pub hot_reload: bool = true
+    pub control: bool = true
+    pub log_file: str = ""
+    pub verbose: bool = false
+    pub json: bool = false
+}
+
+priv const MAX_LOG_BYTES: u64 = 1048576
+
+priv fn append_log(path: str, text: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    // The daemon, action workers and Windows supervisor can all write the same file.
+    // The lock must survive rotation, so it lives beside the log.
+    let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
+    defer { std.sys.Fs.close_quiet(move lock) }
+    std.sys.Fs.lock(lock, .Exclusive)?
+    if std.sys.Fs.exists(path)? {
+        let info = std.sys.Fs.stat(path)?
+        if info.kind == .File && info.len >= MAX_LOG_BYTES {
+            std.sys.Fs.rename(path, "$path.1") catch {
+                e => std.sys.Stdio.eprintln("Cannot rotate log $path: ${e.kind}"),
+            }
+        }
+    }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+pub fn log_line(path: str, message: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    std.sys.Stdio.eprintln(message)
+    if path.is_empty() { return }
+    let text = "${std.time.format_rfc3339(std.sys.Clock.wall())} $message\n"
+    append_log(path, text) catch { e => std.sys.Stdio.eprintln("Cannot write log $path: ${e.kind}") }
+}
+
+priv fn debug_line(options: RunOptions, message: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if options.verbose { log_line(options.log_file, "[debug] $message") }
+}
+
+priv fn refresh_status(mut state: ControlState, engine: Engine, backend: str) {
+    state.status.model = engine.config.engine.model.clone()
+    state.status.vad_enabled = engine.config.vad.enabled
+    state.status.audio_backend = backend.clone()
+    state.status.audio_device = engine.config.audio.device.clone()
+    state.status.triggers = engine.phrases.triggers.len()
+    state.status.variants = engine.keywords.len()
+}
+
+// Follow links on each poll so both editing the target and replacing the link are visible.
+priv fn config_stamp(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+}
+
+priv enum EngineBuild {
+    Ready { engine: Engine, backend: str }
+    Failed(str)
+}
+
+priv fn build_engine(config_file: str, supplied: Option<Config>) -> EngineBuild
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, http.Client } {
+    try {
+        let config = supplied ?? load_config(config_file)?
+        let backend = capture_backend(config.audio.backend)?
+        .Ready { engine: open_engine(config, true)?, backend }
+    } catch {
+        Error { message } => .Failed(message),
+        std.sys.IoError { kind, path } => .Failed("I/O error ($kind): $path"),
+        std.Malformed { at } => .Failed("Malformed data at byte $at"),
+        onnxrt.Error { message } => .Failed("ONNX initialization failed: $message"),
+    }
+}
+
+priv fn poll_daemon(mut servers: Vec<ControlServer>, mut state: ControlState, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Signals, WinApi, WinCalls, std.Unsafe }
+    fails { std.sys.IoError } {
+    for server in mut servers { server.tick(mut state) }
+    while std.sys.Signals.try_recv(watcher)? is .Some(signal) {
+        match signal {
+            .Int | .Term => state.stop = true,
+            .Hup | .Usr2 => state.reload = true,
+            .Usr1 => {
+                state.status.paused = !state.status.paused
+                state.reset = true
+            },
+            _ => {},
+        }
+    }
+}
+
+pub fn run_daemon(options: RunOptions, supplied: Option<Config>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock,
+        std.sys.Net, std.sys.Unix, std.sys.Signals, std.tasks.Tasks, http.Client, std.os.Libc, WinApi, WinCalls, std.Unsafe }
+    fails { Error, AlreadyRunning, std.sys.IoError, std.Malformed, onnxrt.Error } {
+    // Record the file before reading it. A model download can take minutes and the
+    // first poll must catch any edits made while it was in progress.
+    let stamp = config_stamp(options.config)
+    let config = supplied ?? load_config(options.config)?
+    let servers = Vec.new_linear<ControlServer>()
+    defer { servers.drain_with { move s => s.close() } }
+    if options.control { servers.push_linear(ControlServer.open()?) }
+    let signals: Vec<std.sys.Signal> = if std.os.target() is .Windows { [.Int, .Term] }
+        else { [.Int, .Term, .Hup, .Usr1, .Usr2] }
+    let watcher = std.sys.Signals.open(signals)?
+    defer { watcher.close() catch { e => std.sys.Stdio.eprintln("Cannot close signal watcher: ${e.kind}") } }
+    debug_line(options, "Loading ${options.config} with model ${config.engine.model}, precision ${config.engine.precision}, VAD ${config.vad.enabled}")
+    let state = ControlState { status: Status { pid: std.sys.Process.pid(), config_path: options.config.clone(),
+        ok: false, error: "Loading configuration" } }
+    // SystemEnv reads the live process environment and cannot be shared with workers.
+    let env = std.sys.Env.snapshot()
+    let initial = scope {
+        let task = fork {
+            provide { std.sys.Env.Fixed(env.clone()) } { build_engine(options.config, .Some(config.clone())) }
+        }
+        while !std.tasks.Task.is_finished(task) {
+            poll_daemon(mut servers, mut state, watcher) catch {
+                e => { std.tasks.Task.cancel(move task)
+                    fail e },
+            }
+            if state.stop {
+                std.tasks.Task.cancel(move task)
+                log_line(options.log_file, "Stopped during startup")
+                return
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    let (engine, backend) = match move initial {
+        .Ready { engine, backend } => (move engine, move backend),
+        .Failed(message) => fail Error { message },
+    }
+    for warning in engine.warnings { log_line(options.log_file, warning) }
+    state.status.ok = true
+    state.status.error = ""
+    refresh_status(mut state, engine, backend)
+    let queue = std.sync.Channel.new<ActionJob>(64)
+    defer { queue.release() }
+    scope {
+        let worker1 = fork { action_worker(queue) }
+        let worker2 = fork { action_worker(queue) }
+        defer {
+            queue.close()
+            std.tasks.Task.join_ok(move worker1)
+            std.tasks.Task.join_ok(move worker2)
+        }
+        log_line(options.log_file, "Listening (${engine.keywords.len()} acoustic phrases, $backend)")
+        listen(options, stamp, env, mut state, mut engine, mut servers, watcher, queue)?
+    }
+    log_line(options.log_file, "Stopped")
+}
+
+priv fn listen(options: RunOptions, initial: Option<std.sys.Stat>, env: std.sys.EnvMap, mut state: ControlState,
+    mut engine: Engine, mut servers: Vec<ControlServer>, watcher: std.sys.SignalWatcher, queue: std.sync.Channel<ActionJob>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock,
+        std.sys.Net, std.sys.Unix, std.sys.Signals, std.tasks.Tasks, http.Client, std.os.Libc, WinApi, WinCalls, std.Unsafe }
+    fails { Error, std.sys.IoError, onnxrt.Error } {
+    let started = std.sys.Clock.now()
+    let stamp = initial
+    let next_config_check: u64 = 0
+    let reconnect: u64 = 0
+    let streams = Vec.new_linear<Capture>()
+    defer { streams.drain_with { move s => s.close() } }
+    // A separate scope permits cancelling a pending download without cancelling
+    // the action workers. At most one replacement engine is built at a time.
+    scope {
+        let builds = Vec.new_linear<std.tasks.Task<EngineBuild, std.tasks.NoError>>()
+        defer { builds.drain_with { move task => std.tasks.Task.cancel(move task) } }
+        while !state.stop {
+            let now = std.sys.Clock.now()
+            state.status.uptime_seconds = (now - started).to_f64() / 1.0e9
+            poll_daemon(mut servers, mut state, watcher)?
+            if state.stop { break }
+            if !builds.is_empty() && std.tasks.Task.is_finished(builds[0]) {
+                let task = builds.pop_linear() catch { NotFound {} => fail Error { message: "Missing reload task" } }
+                let candidate = std.tasks.Task.join_ok(move task)
+                let error = match move candidate {
+                    .Ready { engine: replacement, backend } => {
+                        if replacement.config.audio != engine.config.audio {
+                            debug_line(options, "Audio configuration changed, restarting capture")
+                            let old = std.mem.replace(mut streams, Vec.new_linear<Capture>())
+                            old.drain_with { move s => s.close() }
+                            reconnect = 0
+                        }
+                        engine = move replacement
+                        refresh_status(mut state, engine, backend)
+                        for warning in engine.warnings { log_line(options.log_file, warning) }
+                        ""
+                    },
+                    .Failed(message) => message,
+                }
+                log_line(options.log_file, state.finish_reload(error))
+            }
+            if builds.is_empty() && (state.reload || (options.hot_reload && now >= next_config_check)) {
+                next_config_check = now + 500000000
+                let current = config_stamp(options.config)
+                if state.reload || (current.is_some() && current != stamp) {
+                    // Record explicit and automatic attempts alike, even if they fail.
+                    stamp = current
+                    state.begin_reload()
+                    debug_line(options, "Reloading ${options.config}")
+                    let task = fork {
+                        provide { std.sys.Env.Fixed(env.clone()) } { build_engine(options.config, .None) }
+                    }
+                    builds.push_linear(move task)
+                }
+            }
+            if state.reset {
+                engine.reset()?
+                state.reset = false
+                debug_line(options, "Reset detection stream, paused=${state.status.paused}")
+            }
+            if streams.is_empty() {
+                if now < reconnect {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+                    continue
+                }
+                let audio = engine.config.audio
+                debug_line(options, "Opening ${state.status.audio_backend} device '${audio.device}' at ${audio.sample_rate} Hz")
+                let retry_at = now + (audio.reconnect_delay * 1.0e9).to_u64()
+                let stream = Capture.open(audio) catch {
+                    Error { message } => {
+                        log_line(options.log_file, "Microphone unavailable ($message), reconnecting")
+                        reconnect = retry_at
+                        continue
+                    },
+                    std.sys.IoError { kind, path } => {
+                        log_line(options.log_file, "Microphone unavailable ($kind: $path), reconnecting")
+                        reconnect = retry_at
+                        continue
+                    },
+                }
+                streams.push_linear(move stream)
+            }
+            let result = streams[0].read(100000000) catch {
+                e => {
+                    debug_line(options, "Capture read failed (${e.kind}): ${e.path}")
+                    .None
+                },
+            }
+            let .Some(samples) = result else {
+                let old = std.mem.replace(mut streams, Vec.new_linear<Capture>())
+                old.drain_with { move s => s.close() }
+                engine.reset()?
+                reconnect = now + (engine.config.audio.reconnect_delay * 1.0e9).to_u64()
+                log_line(options.log_file, "Microphone disconnected; reconnecting")
+                continue
+            }
+            if state.status.paused || samples.is_empty() { continue }
+            for event in engine.accept(samples)? {
+                if options.json { std.sys.Stdio.write_out("${std.json.encode(event_output(event))}\n")? }
+                else { log_line(options.log_file, "${if event.suppressed { "[cooldown] " } else { "" }}Detected '${event.trigger.phrase}' (${event.variant.spoken}) at ${event.audio_time}s") }
+                if event.suppressed { continue }
+                state.status.detections_total += 1
+                state.status.last_detection = .Some(LastDetection { phrase: event.trigger.phrase.clone(),
+                    matched: event.variant.spoken.clone(), name: event.trigger.name.clone(), timestamp: event.detected_at })
+                let job = action_job(event, engine.config.feedback, options.dry_run)
+                job.log_file = options.log_file.clone()
+                if queue.try_send(move job).is_err() { log_line(options.log_file, "Action queue is full; dropping this detection's actions") }
+            }
+        }
+    }
+}

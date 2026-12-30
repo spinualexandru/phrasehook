@@ -1,0 +1,72 @@
+namespace phrasehook
+
+pub fn supervisor_stop_event() -> u64 needs { WinApi } {
+    WinApi.event(0, 1, 0, std.sys.utf8_to_utf16_nul(r"Local\phrasehook-supervisor-stop"))
+}
+
+pub fn supervisor_mutex() -> u64 needs { WinApi } {
+    WinApi.mutex(0, 0, std.sys.utf8_to_utf16_nul(r"Local\phrasehook-supervisor"))
+}
+
+/// Windowless launcher and bounded restart supervisor, shared by both PE entry points.
+pub fn run_launcher(args: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, WinApi }
+    fails { Error, std.sys.IoError } {
+    let running = std.sys.Process.self_path()?
+    let exe = if std.text.lower(running).ends_with("phrasehookw.exe") {
+        windows_sibling(running, "phrasehook.exe")?
+    } else { running }
+    let arguments: Vec<str> = if args.is_empty() { ["gui"] } else { args.clone() }
+    let supervise = arguments[0] == "run"
+    let mutex = if supervise { supervisor_mutex() } else { 0 }
+    let stop = if supervise { supervisor_stop_event() } else { 0 }
+    defer { if stop != 0 { let _ = WinApi.close(stop) }
+        if mutex != 0 { let _ = WinApi.close(mutex) } }
+    let owned = false
+    defer { if owned { let _ = WinApi.release_mutex(mutex) } }
+    if supervise {
+        if mutex == 0 || stop == 0 { fail Error { message: "Cannot create supervisor synchronization handles" } }
+        let woke = WinApi.wait(mutex, 0)
+        let waited = woke != 0 && woke != 128
+        if waited { woke = WinApi.wait(mutex, 10000) }
+        if woke != 0 && woke != 128 { return 3 }
+        owned = true
+        // A stop requested while waiting also applies to the waiting launcher.
+        if waited && WinApi.wait(stop, 0) == 0 { return 0 }
+        let _ = WinApi.reset_event(stop)
+    }
+    let quick: u64 = 0
+    loop {
+        if supervise && WinApi.wait(stop, 0) == 0 { return 0 }
+        let started = std.sys.Clock.now()
+        let cmd = std.sys.command(exe)
+        cmd.args = arguments.clone()
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+        })?
+        let stopping: u64 = 0
+        let code: u8 = 1
+        loop {
+            if (child.try_wait() ?? .Some(.Unknown)) is .Some(status) {
+                code = match status { .Code(value) => value, _ => 1 }
+                break
+            }
+            if supervise && WinApi.wait(stop, 0) == 0 {
+                if stopping == 0 { stopping = std.sys.Clock.now() }
+                if std.sys.Clock.now() - stopping >= 10000000000 { break }
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50000000 })
+        }
+        child.abort()
+        if stopping > 0 || (supervise && WinApi.wait(stop, 0) == 0) { return 0 }
+        if !supervise || code == 0 || code == 3 { return code }
+        quick = if std.sys.Clock.now() - started >= 60000000000 { 1 } else { quick + 1 }
+        if quick > 5 {
+            let log = windows_log_path()
+            std.sys.Fs.make_dir_all(parent_dir(log))?
+            log_line(log, "Supervisor stopped after repeated failures (exit $code)")
+            return code
+        }
+        if WinApi.wait(stop, 3000) == 0 { return 0 }
+    }
+}

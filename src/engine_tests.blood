@@ -1,0 +1,54 @@
+namespace phrasehook
+
+priv fn engine_recording(mut e: Engine, dir: str, file: str, chunk: u64) -> Vec<Detection>
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock }
+    fails { Error, std.sys.IoError, audio.Error, onnxrt.Error } {
+    let wav = audio.decode_wav_mono(std.sys.Fs.read("$dir/test_wavs/$file")?)?
+    let events: Vec<Detection> = []
+    let at: u64 = 0
+    while at < wav.samples.len() {
+        let end = std.num.min(at + chunk, wav.samples.len())
+        for event in e.accept(wav.samples.view_of()[at..end])? { events.push(event.clone()) }
+        at = end
+    }
+    for event in e.flush()? { events.push(event.clone()) }
+    events
+}
+
+test "real engine speech reset silence and cooldowns with and without VAD" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(dir) = std.sys.Env.var("PHRASEHOOK_TEST_MODELS") else {
+            std.test.skip("Set PHRASEHOOK_TEST_MODELS to run the real speech engine")
+            return
+        }
+        let .Some(vad) = std.sys.Env.var("PHRASEHOOK_TEST_VAD") else {
+            std.test.skip("Set PHRASEHOOK_TEST_VAD to run voice-gating integration")
+            return
+        }
+        for enabled in [false, true] {
+            let cfg = parse_config(r#"{"engine":{"cooldown":60},"vad":{"threshold":0.4},"phrases":[{"phrase":"Light up"},{"phrase":"Lovely child"},{"phrase":"Forever"}]}"#, true)?
+            cfg.vad.enabled = enabled
+            let e = Engine.open(cfg, resolve_model(dir, "int8")?, vad)?
+            let silence: Vec<f32> = Vec.filled(16000 * 2, 0.0)
+            assert(e.accept(silence)?.is_empty())
+            assert(e.speech_active() == !enabled)
+            let first = engine_recording(mut e, dir, "0.wav", 137)?
+            assert(first.len() == 1)
+            assert(first[0].trigger.phrase == "Light up")
+            assert(!first[0].suppressed)
+            assert(first[0].audio_time >= 5.0 && first[0].audio_time < 6.5)
+            assert(!first[0].tokens.is_empty())
+            e.reset()?
+            let second = engine_recording(mut e, dir, "1.wav", 1024)?
+            assert(second.len() == 2)
+            assert(second[0].trigger.phrase == "Lovely child")
+            assert(second[1].trigger.phrase == "Forever")
+            assert(!second[0].suppressed && !second[1].suppressed)
+            let again = engine_recording(mut e, dir, "0.wav", 5000)?
+            assert(again.len() == 1)
+            assert(again[0].suppressed)
+            assert(e.pending.is_empty() && e.pre_roll.is_empty())
+            assert(e.flush()?.is_empty())
+        }
+    }
+}

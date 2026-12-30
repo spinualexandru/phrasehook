@@ -1,0 +1,100 @@
+namespace phrasehook
+
+priv fn unicode_row(table: [u32], stride: u64, cp: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = table.len() / stride
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = table[mid * stride]
+        if key < cp { lo = mid + 1 } else { hi = mid }
+    }
+    if lo * stride < table.len() && table[lo * stride] == cp { .Some(lo * stride) } else { .None }
+}
+
+priv fn combining_class(cp: u32) -> u32 {
+    if unicode_row(NFKC_CCC, 2, cp) is .Some(i) { NFKC_CCC[i + 1] } else { 0 }
+}
+
+// Supplement the standard library's one-to-one case mapping with expansions such as ß → SS.
+priv fn push_cased(mut out: str, ch: std.text.Char, upper: bool) {
+    let cp: u32 = ch
+    if cp >= 128 {
+        let table: [u32] = if upper { UPPER_EXPANSIONS } else { LOWER_EXPANSIONS }
+        if unicode_row(table, 4, cp) is .Some(i) {
+            std.text.push_scalar(mut out, table[i + 1])
+            std.text.push_scalar(mut out, table[i + 2])
+            if table[i + 3] != 0 { std.text.push_scalar(mut out, table[i + 3]) }
+            return
+        }
+    }
+    std.text.push_char(mut out, if upper { std.text.upper_char(ch) } else { std.text.lower_char(ch) })
+}
+
+priv fn compose_scalar(a: u32, b: u32) -> Option<u32> {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return .Some(0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28)
+    }
+    if a >= 0xac00 && a <= 0xd7a3 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
+        return .Some(a + b - 0x11a7)
+    }
+    let lo: u64 = 0
+    let hi = NFKC_COMPOSE.len() / 3
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let x = NFKC_COMPOSE[mid * 3]
+        let y = NFKC_COMPOSE[mid * 3 + 1]
+        if x < a || (x == a && y < b) { lo = mid + 1 } else { hi = mid }
+    }
+    let at = lo * 3
+    if at < NFKC_COMPOSE.len() && NFKC_COMPOSE[at] == a && NFKC_COMPOSE[at + 1] == b {
+        .Some(NFKC_COMPOSE[at + 2])
+    } else { .None }
+}
+
+/// Unicode Standard Annex #15: compatibility decomposition, ordering, composition.
+pub fn nfkc(text: str) -> str {
+    let decomposed: Vec<u32> = []
+    for c in text.chars() {
+        let cp: u32 = c
+        if cp >= 0xac00 && cp <= 0xd7a3 {
+            let s = cp - 0xac00
+            decomposed.push(0x1100 + s / 588)
+            decomposed.push(0x1161 + s % 588 / 28)
+            if s % 28 != 0 { decomposed.push(0x11a7 + s % 28) }
+        } else if unicode_row(NFKC_INDEX, 3, cp) is .Some(i) {
+            let start = NFKC_INDEX[i + 1].to_u64()
+            let count = NFKC_INDEX[i + 2].to_u64()
+            for j in start..start + count { decomposed.push(NFKC_DATA[j]) }
+        } else { decomposed.push(cp) }
+    }
+    // Stable ordering within each combining sequence.
+    for i in 1..decomposed.len() {
+        let cls = combining_class(decomposed[i])
+        if cls == 0 { continue }
+        let j = i
+        while j > 0 && combining_class(decomposed[j - 1]) > cls {
+            let tmp = decomposed[j - 1]
+            decomposed[j - 1] = decomposed[j]
+            decomposed[j] = tmp
+            j -= 1
+        }
+    }
+    let composed: Vec<u32> = []
+    let starter: u64 = 0
+    let previous: u32 = 0
+    for cp in decomposed {
+        let cls = combining_class(cp)
+        if !composed.is_empty() && (previous < cls || previous == 0) {
+            if compose_scalar(composed[starter], cp) is .Some(joined) {
+                composed[starter] = joined
+                continue
+            }
+        }
+        if cls == 0 { starter = composed.len() }
+        composed.push(cp)
+        previous = cls
+    }
+    let result = ""
+    for cp in composed { std.text.push_scalar(mut result, cp) }
+    result
+}

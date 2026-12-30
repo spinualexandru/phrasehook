@@ -1,2 +1,9 @@
-# Keep the embedded defaults consistent with the TOML editor's LF output.
-crates/phrasehook-core/src/config/default*.toml text eol=lf
+# Keep Blood sources, lockfiles, scripts and CI fixtures consistent across platforms.
+*.blood text eol=lf
+package.lock text eol=lf
+tests/data/*.jsonl text eol=lf
+*.sh text eol=lf
+packaging/appimage/AppRun text eol=lf
+tools/*.py text eol=lf
+tools/linux-blood text eol=lf
+tools/phrasehook-clang text eol=lf

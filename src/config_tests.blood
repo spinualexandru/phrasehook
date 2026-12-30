@@ -1,0 +1,72 @@
+namespace phrasehook
+
+test "config defaults match existing installations" {
+    let c = parse_config("{}", true)?
+    assert(c.engine.num_threads == 1)
+    assert(c.audio.sample_rate == 16000)
+    assert(c.names()?[0].name == "Computer")
+    assert(c.expand()?.variants.is_empty())
+}
+
+test "name aliases cross product and shared trigger cooldown" {
+    let c = parse_config(r#"{
+        "agent":{"names":[{"name":"Newton","may_sound_like":["Newtown","Newawn"]},"Computer"]},
+        "vars":{"greeting":"Hey"},
+        "phrases":[{"phrase":"{{greeting}}, {{name}}","may_sound_like":["Hi {{name}}"],"actions":"echo {{name|shell}}"}]
+    }"#, true)?
+    let p = c.expand()?
+    assert(p.triggers.len() == 2)
+    assert(p.variants.len() == 8)
+    assert(p.triggers[0].phrase == "Hey, Newton")
+    assert(p.variants[2].spoken == "Hey, Newawn")
+    assert(p.variants[0].trigger == p.variants[5].trigger)
+    assert(p.triggers[0].actions[0].shell == .Some(true))
+}
+
+test "blank and duplicate name aliases never create a nameless wake phrase" {
+    let c = parse_config(r#"{
+        "agent":{"names":[{"name":"Newton","may_sound_like":["","  "," Newton "," Newtown ","Newtown"]}]},
+        "phrases":[{"phrase":"Hey {{name}}","may_sound_like":["Hi {{name}}"]}]
+    }"#, true)?
+    let variants = c.expand()?.variants
+    assert([v.spoken.clone() for v in variants] == ["Hey Newton", "Hey Newtown", "Hi Newton", "Hi Newtown"])
+}
+
+test "invalid config and ambiguous actions are refused" {
+    for text in [
+        r#"{"engine":{"num_threads":0}}"#,
+        r#"{"engine":{"typo":1}}"#,
+        r#"{"phrases":[{"phrase":"{{matched}}"}]}"#,
+        r#"{"agent":{"names":[]},"phrases":[{"phrase":"Hey {{name}}"}]}"#,
+        r#"{"phrases":[{"phrase":"Hi","actions":{"command":"ls","args":["ls"]}}]}"#,
+        r#"{"phrases":[{"phrase":"Hi","actions":{"type":"webhook"}}]}"#,
+    ] {
+        let result = try parse_config(text, true)
+        assert(result.is_err())
+    }
+}
+
+test "toml shorthand actions and native JSON agree" {
+    let c = parse_config("[[phrases]]\nphrase = 'Hey'\nactions = ['echo hi', {title='Hi', body='Hello'}]\n", false)?
+    let actions = c.phrases[0].action_list()?
+    assert(actions.len() == 2)
+    assert(actions[0].kind == "command")
+    assert(actions[1].kind == "notify")
+}
+
+test "action kind survives incomplete field edits without relaxing validation" {
+    let url = std.json.Value.parse(r#"{"url":"","command":null}"#)?
+    assert(action_kind(url) == "webhook")
+    assert((try parse_action(url)).is_err())
+    assert(action_kind(std.json.Value.parse(r#"{"type":"notify","command":""}"#)?) == "notify")
+    assert(action_kind(std.json.Value.parse(r#"{"sound":""}"#)?) == "sound")
+    assert(action_kind(.Str("")) == "command")
+}
+
+test "templates preserve unknowns and quote shell metacharacters" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("name", "O'Neil $(touch /tmp/no)")
+    assert(render_template("{{ name | shell }}", vars, false) == "'O'\\''Neil $(touch /tmp/no)'")
+    assert(render_template("{{name|shell}}", vars, true) == "'O''Neil $(touch /tmp/no)'")
+    assert(render_template("{{missing}}", vars, false) == "{{missing}}")
+}

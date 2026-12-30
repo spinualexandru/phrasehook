@@ -1,0 +1,162 @@
+namespace phrasehook
+
+priv fn gui_names(s: GuiState, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    v.col("agent", gui_card(t)) { mut v =>
+        v.row("top", ui.Box.row(8.0)) { mut v =>
+            gui_section(mut v, t, "person", "Agent names")
+            gui_button(mut v, "add-name", "+ Add name", t.button, .AddName)
+        }
+        if s.names.is_empty() {
+            v.text("empty", "Add a name to use {{name}} in your wake phrases.", t.muted)
+        } else if !t.tiny {
+            v.row("columns", ui.Box.row(10.0)) { mut v =>
+                v.text_box("name", "Name", .Fill, .Hug, t.muted)
+                v.text_box("aliases", "Phonetic aliases, separated by commas", .Fill, .Hug, t.muted)
+                v.spacer("end", .Fixed(34.0), .Fixed(1.0))
+            }
+        }
+        for i in 0..s.names.len() {
+            v.row("name-$i", ui.Box.row(10.0)) { mut v =>
+                let g = if t.tiny { v.open_col("data", ui.Box.col(6.0)) }
+                    else { v.open_row("data", ui.Box.row(10.0)) }
+                if t.tiny { v.text("name-label", "Name", t.muted) }
+                v.field("name", "Name", s.names[i].name, ui.FieldSpec { style: t.field }) {
+                    move value => .Name { index: i, value: move value }
+                }
+                if t.tiny { v.text("alias-label", "Phonetic aliases, separated by commas", t.muted) }
+                v.field("sounds", "Phonetic aliases", s.alias_drafts[i], ui.FieldSpec { style: t.field }) {
+                    move value => .Alias { index: i, value: move value }
+                }
+                v.end(move g)
+                gui_remove(mut v, t, "Remove name ${i + 1}", .RemoveName(i))
+            }
+        }
+    }
+}
+
+priv fn action_title(kind: str) -> str {
+    match kind {
+        "notify" => "Notification",
+        "sound" => "Sound",
+        "webhook" => "Webhook",
+        _ => "Command",
+    }
+}
+
+priv fn gui_rule(row: GuiRule, i: u64, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    let actions = row.action_values() ?? []
+    let count = actions.len()
+    let summary: Vec<str> = [action_title(action_kind(action)) for action in actions]
+    let label = if count == 0 { "Add actions" } else if count == 1 { "1 action" } else { "$count actions" }
+    v.col("rule-$i", gui_card(t)) { mut v =>
+        v.row("phrase-row", ui.Box.row(12.0)) { mut v =>
+            gui_switch(mut v, "enabled", "Enable phrase ${i + 1}", row.enabled, .RuleEnabled { index: i, value: !row.enabled })
+            v.field("phrase", "Wake phrase", row.phrase, ui.FieldSpec { style: t.field }) {
+                move value => .RuleText { index: i, field: "phrase", value: move value }
+            }
+            gui_remove(mut v, t, "Remove phrase ${i + 1}", .RemoveRule(i))
+        }
+        v.row("options", ui.Box.row(10.0)) { mut v =>
+            gui_disclosure(mut v, t, "actions", label, row.expanded, .RuleDetails(i))
+            if !row.expanded && !t.stacked {
+                v.text_box("summary", std.text.join(summary, "  ·  "), .Fill, .Hug, t.muted)
+            } else { v.spacer("between", .Fill, .Fixed(1.0)) }
+            gui_disclosure(mut v, t, "advanced", "Advanced", row.advanced, .RuleAdvanced(i))
+        }
+        if row.expanded { gui_actions(row, i, actions, t, mut v) }
+        if row.advanced {
+            gui_divider(mut v, t, "advanced-rule")
+            v.text("aliases-label", "Phonetic aliases (JSON array)", t.muted)
+            v.field("aliases", "Phonetic aliases", row.aliases, ui.FieldSpec { style: t.field }) {
+                move value => .RuleText { index: i, field: "aliases", value: move value }
+            }
+            v.text("additional-label", "Additional phrases (JSON array)", t.muted)
+            v.field("additional", "Additional phrases", row.phrases, ui.FieldSpec { style: t.field }) {
+                move value => .RuleText { index: i, field: "phrases", value: move value }
+            }
+            v.text("actions-label", "Actions (JSON)", t.muted)
+            v.field("actions", "Actions", row.actions, ui.FieldSpec { style: t.field }) {
+                move value => .RuleText { index: i, field: "actions", value: move value }
+            }
+        }
+    }
+}
+
+priv fn gui_phrases(s: GuiState, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    gui_names(s, t, mut v)
+    v.row("phrase-tools", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { top: 9.0 } }) { mut v =>
+        v.col("title", ui.Box.col(6.0)) { mut v =>
+            gui_section(mut v, t, "Phrases", "Wake phrases")
+            v.text("hint", "Use {{name}} to match any agent name.", t.muted)
+        }
+        gui_button(mut v, "add-rule", "+ Add phrase", t.button, .AddRule)
+    }
+    for i in 0..s.rules.len() { gui_rule(s.rules[i], i, t, mut v) }
+}
+
+priv fn gui_action_field(mut v: ui.View<GuiMessage>, t: GuiTheme, row: GuiRule, rule: u64, index: u64, action: std.json.Value,
+    field: str, label: str, json: bool, fallback: str) {
+    let value = action.get(field) ?? .Null
+    let draft: Option<str> = if index < row.drafts.len() { row.drafts[index].lookup(field) } else { .None }
+    let shown = draft ?? if value.is_null() { fallback.clone() } else if json { value.encode() } else { value.as_str() ?? "" }
+    v.col("edit-$field", ui.Box.col(6.0)) { mut v =>
+        v.text("label", label, t.muted)
+        v.field(field, label, shown, ui.FieldSpec { style: t.field }) { move text =>
+            .ActionField { rule, index, field: field.clone(), value: move text, json }
+        }
+    }
+}
+
+priv fn gui_actions(row: GuiRule, rule: u64, actions: Vec<std.json.Value>, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    v.text("context", "Action templates accept {{phrase}}, {{matched}}, {{name}}, {{hostname}}, {{user}}, {{timestamp}} and |shell.", t.muted)
+    for i in 0..actions.len() {
+        let item = actions[i]
+        let kind = action_kind(item)
+        let fields = if item.is_str() {
+            std.json.Value.parse("{\"command\":${item.encode()}}") ?? .Null
+        } else { item.clone() }
+        v.col("action-$i", ui.Box.col(10.0)) { mut v =>
+            gui_divider(mut v, t, "line")
+            v.row("action-header", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("type", "${i + 1}. ${action_title(kind)}", t.accent)
+                gui_remove(mut v, t, "Remove action ${i + 1}", .RemoveAction { rule, index: i })
+            }
+            match kind {
+                "notify" => {
+                    gui_action_field(mut v, t, row, rule, i, fields, "title", "Notification title", false, "phrasehook")
+                    gui_action_field(mut v, t, row, rule, i, fields, "body", "Message", false, "Detected: {{phrase}}")
+                },
+                "sound" => {
+                    gui_action_field(mut v, t, row, rule, i, fields, "sound", "Sound: chime / ding / pop / file path", false, "chime")
+                    gui_action_field(mut v, t, row, rule, i, fields, "volume", "Volume (0–1)", true, "0.6")
+                },
+                "webhook" => {
+                    gui_action_field(mut v, t, row, rule, i, fields, "url", "Webhook URL", false, "")
+                    gui_action_field(mut v, t, row, rule, i, fields, "method", "HTTP method", false, "POST")
+                    gui_action_field(mut v, t, row, rule, i, fields, "headers", "Headers (JSON object)", true, "{}")
+                    gui_action_field(mut v, t, row, rule, i, fields, "payload", "Payload (JSON object, string, or null)", true, "null")
+                    gui_action_field(mut v, t, row, rule, i, fields, "timeout", "Timeout (seconds)", true, "10")
+                },
+                _ => {
+                    if !(fields.get("args") ?? .Null).is_null() {
+                        gui_action_field(mut v, t, row, rule, i, fields, "args", "Executable and arguments (JSON array)", true, "[]")
+                    } else { gui_action_field(mut v, t, row, rule, i, fields, "command", "Shell command", false, "") }
+                    gui_action_field(mut v, t, row, rule, i, fields, "cwd", "Working directory (optional)", false, "")
+                    gui_action_field(mut v, t, row, rule, i, fields, "env", "Environment overrides (JSON)", true, "{}")
+                    gui_action_field(mut v, t, row, rule, i, fields, "timeout", "Timeout seconds (null for unlimited)", true, "null")
+                    let background = (fields.get("background") ?? .Null).as_bool() ?? true
+                    gui_row(mut v, t, "run", "Run in background", "") { mut v =>
+                        gui_switch(mut v, "background", "Run in background", background,
+                            .ActionField { rule, index: i, field: "background", value: "${!background}", json: true })
+                    }
+                },
+            }
+        }
+    }
+    let group = if t.stacked { v.open_col("add-actions", ui.Box.col(7.0)) }
+        else { v.open_row("add-actions", ui.Box.row(7.0)) }
+    for kind in ["command", "notify", "sound", "webhook"] {
+        gui_button(mut v, "add-$kind", "+ ${action_title(kind)}", t.button, .AddAction { rule, kind: kind.clone() })
+    }
+    v.end(move group)
+}

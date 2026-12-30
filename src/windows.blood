@@ -1,0 +1,447 @@
+namespace phrasehook
+
+@repr(C)
+@derive(Copy)
+pub struct WinGuid { pub a: u32
+    pub b: u16
+    pub c: u16
+    pub d: u64 }
+
+@target(os: "windows")
+pub shareable extern service WinApi {
+    fn co_init(reserved: u64, mode: u32) -> i32 = "CoInitializeEx"
+    fn co_uninit() = "CoUninitialize"
+    fn co_create(class: WinGuid, outer: u64, context: u32, iid: WinGuid, mut out: u64) -> i32 = "CoCreateInstance"
+    fn co_free(ptr: u64) = "CoTaskMemFree"
+    fn prop_clear(@ptr mut value: [u8]) -> i32 = "PropVariantClear"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn error() -> u32 = "GetLastError"
+    fn process_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn token_info(token: u64, kind: u32, @ptr mut buffer: [u8], size: u32, mut needed: u32) -> i32 = "GetTokenInformation"
+    fn sid_string(sid: u64, mut text: u64) -> i32 = "ConvertSidToStringSidW"
+    fn local_free(ptr: u64) -> u64 = "LocalFree"
+    fn descriptor(@ptr text: [u16], revision: u32, mut out: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    fn create_pipe(@ptr name: [u16], access: u32, mode: u32, instances: u32, output: u32, input: u32,
+        timeout: u32, security: WinSecurity) -> u64 = "CreateNamedPipeW"
+    fn connect_pipe(handle: u64, overlapped: u64) -> i32 = "ConnectNamedPipe"
+    fn disconnect_pipe(handle: u64) -> i32 = "DisconnectNamedPipe"
+    fn pipe_state(handle: u64, mut mode: u32, collection: u64, timeout: u64) -> i32 = "SetNamedPipeHandleState"
+    fn server_pid(handle: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId"
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    // Indirect forms keep the canonical std ReadFile/CreateFileW ABI declarations unique.
+    fn proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn module(@ptr name: [u16]) -> u64 = "GetModuleHandleW"
+    fn mutex(security: u64, owner: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn release_mutex(handle: u64) -> i32 = "ReleaseMutex"
+    fn event(security: u64, manual: i32, initial: i32, @ptr name: [u16]) -> u64 = "CreateEventW"
+    fn set_event(handle: u64) -> i32 = "SetEvent"
+    fn reset_event(handle: u64) -> i32 = "ResetEvent"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn registry_get(key: u64, @ptr subkey: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], mut size: u32) -> i32 = "RegGetValueW"
+    fn argv(@ptr line: [u16], mut count: i32) -> u64 = "CommandLineToArgvW"
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinSecurity { pub size: u32 = 24
+    pub descriptor: u64
+    pub inherit: i32 = 0 }
+
+pub shareable extern service WinCalls {
+    @indirect fn zero(fp: u64, object: u64) -> i32
+    @indirect fn out64(fp: u64, object: u64, mut out: u64) -> i32
+    @indirect fn out32(fp: u64, object: u64, mut out: u32) -> i32
+    @indirect fn indexed(fp: u64, object: u64, index: u32, mut out: u64) -> i32
+    @indirect fn endpoint(fp: u64, object: u64, flow: u32, role: u32, mut out: u64) -> i32
+    @indirect fn device(fp: u64, object: u64, @ptr name: [u16], mut out: u64) -> i32
+    @indirect fn activate(fp: u64, object: u64, iid: WinGuid, context: u32, params: u64, mut out: u64) -> i32
+    @indirect fn initialize(fp: u64, object: u64, mode: u32, flags: u32, duration: i64,
+        period: i64, format: u64, session: u64) -> i32
+    @indirect fn service(fp: u64, object: u64, iid: WinGuid, mut out: u64) -> i32
+    @indirect fn buffer(fp: u64, object: u64, mut data: u64, mut frames: u32, mut flags: u32,
+        device_position: u64, qpc: u64) -> i32
+    @indirect fn release_buffer(fp: u64, object: u64, frames: u32) -> i32
+    @indirect fn property(fp: u64, object: u64, key: WinPropertyKey, @ptr mut value: [u8]) -> i32
+    @indirect fn read(fp: u64, handle: u64, @ptr mut data: [u8], count: u32, mut read: u32, overlapped: u64) -> i32
+    @indirect fn write(fp: u64, handle: u64, @ptr data: [u8], count: u32, mut written: u32, overlapped: u64) -> i32
+    @indirect fn open(fp: u64, @ptr name: [u16], access: u32, share: u32, security: u64,
+        creation: u32, flags: u32, template: u64) -> u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinPropertyKey { pub guid: WinGuid
+    pub id: u32 }
+
+priv fn com_method(object: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+priv fn com_check(code: i32, operation: str) fails { Error } {
+    if code < 0 { fail Error { message: "$operation failed (HRESULT $code)" } }
+}
+
+priv fn com_release(object: u64) needs { std.Unsafe, WinCalls } {
+    if object != 0 { let _ = WinCalls.zero(com_method(object, 2), object) }
+}
+
+pub fn win_text(ptr: u64) -> str needs { std.Unsafe } {
+    if ptr == 0 { return "" }
+    let units: Vec<u16> = []
+    let p = std.ffi.Ptr.from_raw<u16>(ptr)
+    for i in 0..32768 {
+        let c = p.read_at(i)
+        if c == 0 { break }
+        units.push(c)
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+priv fn win_symbol(name: std.ffi.CStr) -> u64 needs { WinApi } {
+    WinApi.proc_address(WinApi.module(std.sys.utf8_to_utf16_nul("kernel32.dll")), name)
+}
+
+priv fn win_enumerator() -> u64 needs { WinApi } fails { Error } {
+    let out: u64 = 0
+    com_check(WinApi.co_create(WinGuid { a: 0xbcde0395, b: 0xe52f, c: 0x467c, d: 0x2e69919257c43d8e }, 0, 1,
+        WinGuid { a: 0xa95664d2, b: 0x9614, c: 0x4f35, d: 0xe61736b68dde46a7 }, mut out), "Enumerate microphones")?
+    out
+}
+
+priv fn win_device_id(device: u64) -> str needs { WinApi, WinCalls, std.Unsafe } fails { Error } {
+    let ptr: u64 = 0
+    com_check(WinCalls.out64(com_method(device, 5), device, mut ptr), "Microphone ID")?
+    defer { WinApi.co_free(ptr) }
+    win_text(ptr)
+}
+
+priv fn win_device_name(device: u64) -> str needs { WinApi, WinCalls, std.Unsafe } fails { Error } {
+    let store: u64 = 0
+    com_check(WinCalls.indexed(com_method(device, 4), device, 0, mut store), "Microphone properties")?
+    defer { com_release(store) }
+    let value: Vec<u8> = Vec.filled(24, 0)
+    let key = WinPropertyKey { guid: WinGuid { a: 0xa45c254e, b: 0xdf1c, c: 0x4efd, d: 0xe050a846d1672080 }, id: 14 }
+    com_check(WinCalls.property(com_method(store, 5), store, key, mut value), "Microphone name")?
+    defer { let _ = WinApi.prop_clear(mut value) }
+    if std.bytes.load_u16_le(value, 0) != 31 { return win_device_id(device)? }
+    win_text(std.bytes.load_u64_le(value, 8))
+}
+
+pub fn windows_devices() -> str needs { WinApi, WinCalls, std.Unsafe } fails { Error } {
+    let init = WinApi.co_init(0, 0)
+    if init < 0 && init != -2147417850 { com_check(init, "Initialize COM")? }
+    defer { if init >= 0 { WinApi.co_uninit() } }
+    let enumerator = win_enumerator()?
+    defer { com_release(enumerator) }
+    let collection: u64 = 0
+    com_check(WinCalls.endpoint(com_method(enumerator, 3), enumerator, 1, 1, mut collection), "Microphone list")?
+    defer { com_release(collection) }
+    let count: u32 = 0
+    com_check(WinCalls.out32(com_method(collection, 3), collection, mut count), "Microphone count")?
+    let out = "default\tSystem default microphone\n"
+    for i in 0..count.to_u64() {
+        let device: u64 = 0
+        com_check(WinCalls.indexed(com_method(collection, 4), collection, i.to_u32(), mut device), "Microphone")?
+        defer { com_release(device) }
+        out.push("${win_device_id(device)?}\t${win_device_name(device)?}\n")
+    }
+    out
+}
+
+pub struct Wasapi {
+    priv client: u64
+    priv capture: u64
+    priv initialized: bool
+    priv channels: u64
+    priv stride: u64
+    priv bits: u16
+    priv floating: bool
+    priv resampler: audio.MonoResampler
+    priv default_id: str = ""
+    priv next_device_check: u64 = 0
+}
+
+pub fn Wasapi.open(config: AudioConfig) -> Wasapi
+    needs { WinApi, WinCalls, std.Unsafe } fails { Error } {
+    let init = WinApi.co_init(0, 0)
+    if init < 0 && init != -2147417850 { com_check(init, "Initialize COM")? }
+    errdefer { if init >= 0 { WinApi.co_uninit() } }
+    let enumerator = win_enumerator()?
+    defer { com_release(enumerator) }
+    let device: u64 = 0
+    if config.device.is_empty() || config.device == "default" {
+        com_check(WinCalls.endpoint(com_method(enumerator, 4), enumerator, 1, 0, mut device), "Default microphone")?
+    } else {
+        let id = config.device.clone()
+        if !id.starts_with("{") {
+            for line in windows_devices()?.lines() {
+                let pair = line.split("\t")
+                if pair.len() == 2 && pair[1] == config.device { id = pair[0].clone() }
+            }
+        }
+        com_check(WinCalls.device(com_method(enumerator, 5), enumerator, std.sys.utf8_to_utf16_nul(id), mut device), "Select microphone")?
+    }
+    defer { com_release(device) }
+    let default_id = if config.device.is_empty() || config.device == "default" { win_device_id(device)? } else { "" }
+    let client: u64 = 0
+    com_check(WinCalls.activate(com_method(device, 3), device,
+        WinGuid { a: 0x1cb9ad4c, b: 0xdbfa, c: 0x4c32, d: 0xb203a768f5c278b1 }, 23, 0, mut client), "Activate WASAPI")?
+    errdefer { com_release(client) }
+    let format: u64 = 0
+    com_check(WinCalls.out64(com_method(client, 8), client, mut format), "Microphone format")?
+    defer { WinApi.co_free(format) }
+    let p = std.ffi.Ptr.from_raw<u16>(format)
+    let tag = p.read()
+    let channels = p.read_at(1).to_u64()
+    let rate = std.ffi.Ptr.from_raw<u32>(format + 4).read()
+    let stride = p.read_at(6).to_u64()
+    let bits = p.read_at(7)
+    let subtype = if tag == 65534 && p.read_at(8) >= 22 { std.ffi.Ptr.from_raw<u32>(format + 24).read() } else { tag.to_u32() }
+    if channels == 0 || channels > 32 || rate == 0 || stride != channels * (bits / 8).to_u64() ||
+        (subtype != 1 && subtype != 3) || (subtype == 3 && bits != 32) ||
+        (subtype == 1 && bits != 8 && bits != 16 && bits != 24 && bits != 32) {
+        fail Error { message: "Unsupported WASAPI microphone format" }
+    }
+    com_check(WinCalls.initialize(com_method(client, 3), client, 0, 0, 1000000, 0, format, 0), "Initialize WASAPI stream")?
+    let capture: u64 = 0
+    com_check(WinCalls.service(com_method(client, 14), client,
+        WinGuid { a: 0xc8adbd64, b: 0xe71e, c: 0x48a0, d: 0x17d35c395c18dea4 }, mut capture), "WASAPI capture service")?
+    errdefer { com_release(capture) }
+    com_check(WinCalls.zero(com_method(client, 10), client), "Start microphone")?
+    Wasapi { client, capture, initialized: init >= 0, channels, stride, bits, floating: subtype == 3, default_id,
+        resampler: audio.MonoResampler.new(rate, config.sample_rate) }
+}
+
+pub fn Wasapi.close(move s: Wasapi) needs { WinApi, WinCalls, std.Unsafe } {
+    let _ = WinCalls.zero(com_method(s.client, 11), s.client)
+    com_release(s.capture)
+    com_release(s.client)
+    if s.initialized { WinApi.co_uninit() }
+}
+
+pub fn Wasapi.read(mut s: Wasapi, timeout_ns: u64) -> Vec<f32>
+    needs { WinApi, WinCalls, std.Unsafe, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    // The old endpoint may remain valid after the system default changes.
+    if !s.default_id.is_empty() && now >= s.next_device_check {
+        s.next_device_check = now + 1000000000
+        let enumerator = win_enumerator()?
+        defer { com_release(enumerator) }
+        let device: u64 = 0
+        com_check(WinCalls.endpoint(com_method(enumerator, 4), enumerator, 1, 0, mut device), "Default microphone")?
+        defer { com_release(device) }
+        if win_device_id(device)? != s.default_id { fail Error { message: "Default microphone changed" } }
+    }
+    let deadline = now + timeout_ns
+    let frames: u32 = 0
+    loop {
+        com_check(WinCalls.out32(com_method(s.capture, 5), s.capture, mut frames), "Poll microphone")?
+        if frames > 0 { break }
+        if std.sys.Clock.now() >= deadline { return [] }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+    }
+    let ptr: u64 = 0
+    let flags: u32 = 0
+    com_check(WinCalls.buffer(com_method(s.capture, 3), s.capture, mut ptr, mut frames, mut flags, 0, 0), "Read microphone")?
+    defer { let _ = WinCalls.release_buffer(com_method(s.capture, 4), s.capture, frames) }
+    let samples: Vec<f32> = Vec.filled(frames.to_u64(), 0.0)
+    if (flags & 2) == 0 {
+        let data = std.ffi.Ptr.from_raw<u8>(ptr)
+        for i in 0..samples.len() {
+            let total: f32 = 0.0
+            for ch in 0..s.channels {
+                let at = i * s.stride + ch * (s.bits / 8).to_u64()
+                let raw: u32 = 0
+                for byte in 0..(s.bits / 8).to_u64() { raw |= data.read_at(at + byte).to_u32() << (byte * 8).to_u32() }
+                let x = if s.floating { std.f32.from_bits(raw) }
+                    else if s.bits == 8 { (raw.to_f32() - 128.0) / 128.0 }
+                    else {
+                        let base: f64 = 2.0
+                        let scale = base.pow((s.bits - 1).to_f64())
+                        let signed = if (raw & (1 << (s.bits - 1).to_u32())) != 0 { raw.to_f64() - scale * 2.0 } else { raw.to_f64() }
+                        (signed / scale).to_f32()
+                    }
+                if x.is_finite() { total += x }
+            }
+            samples[i] = total / s.channels.to_f32()
+        }
+    }
+    let result: Vec<f32> = []
+    let output: Vec<f32> = Vec.filled(1024, 0.0)
+    let at: u64 = 0
+    loop {
+        let count = s.resampler.process(samples.view_of()[at..samples.len()], mut output)
+        at += count.consumed
+        for i in 0..count.written { result.push(output[i]) }
+        if count.written < output.len() { break }
+    }
+    result
+}
+
+priv fn keep_win_buffer(_data: [u8]) {}
+
+priv fn windows_sid(process: u64) -> str needs { WinApi, std.Unsafe } fails { Error } {
+    let token: u64 = 0
+    if WinApi.process_token(process, 8, mut token) == 0 { fail Error { message: "Cannot read process identity" } }
+    defer { let _ = WinApi.close(token) }
+    let needed: u32 = 0
+    let data: Vec<u8> = Vec.filled(65536, 0)
+    // TOKEN_USER contains a SID pointer into this allocation.
+    defer { keep_win_buffer(data) }
+    if WinApi.token_info(token, 1, mut data, 65536, mut needed) == 0 { fail Error { message: "Cannot read user SID" } }
+    let ptr: u64 = 0
+    if WinApi.sid_string(std.bytes.load_u64_le(data, 0), mut ptr) == 0 { fail Error { message: "Cannot format user SID" } }
+    defer { let _ = WinApi.local_free(ptr) }
+    win_text(ptr)
+}
+
+priv fn windows_pipe_name(sid: str) -> str { "\\\\.\\pipe\\phrasehook-$sid" }
+
+priv fn pipe_read(handle: u64, mut buffer: [u8]) -> u64
+    needs { WinApi, WinCalls, std.Unsafe } fails { Error } {
+    let read: u32 = 0
+    if WinCalls.read(win_symbol(c"ReadFile"), handle, mut buffer, buffer.len().to_u32(), mut read, 0) == 0 {
+        let code = WinApi.error()
+        if code != 232 { fail Error { message: "Pipe read failed ($code)" } }
+    }
+    read.to_u64()
+}
+
+priv fn pipe_write(handle: u64, buffer: [u8]) -> u64
+    needs { WinApi, WinCalls, std.Unsafe } fails { Error } {
+    let written: u32 = 0
+    if WinCalls.write(win_symbol(c"WriteFile"), handle, buffer, buffer.len().to_u32(), mut written, 0) == 0 {
+        fail Error { message: "Pipe write failed (${WinApi.error()})" }
+    }
+    written.to_u64()
+}
+
+pub fn windows_send_control(command: str, timeout_ns: u64) -> Status
+    needs { WinApi, WinCalls, std.Unsafe, std.sys.Clock } fails { Error } {
+    let sid = windows_sid(std.u64.MAX)?
+    let name = std.sys.utf8_to_utf16_nul(windows_pipe_name(sid))
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let handle: u64 = std.u64.MAX
+    loop {
+        handle = WinCalls.open(win_symbol(c"CreateFileW"), name, 0xc0000000, 0, 0, 3, 0, 0)
+        if handle != std.u64.MAX { break }
+        if std.sys.Clock.now() >= deadline || WinApi.error() != 231 {
+            fail Error { message: "Phrasehook daemon is not running" }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5000000 })
+    }
+    defer { let _ = WinApi.close(handle) }
+    let pid: u32 = 0
+    if WinApi.server_pid(handle, mut pid) == 0 { fail Error { message: "Cannot verify daemon identity" } }
+    let process = WinApi.open_process(0x1000, 0, pid)
+    if process == 0 { fail Error { message: "Cannot open daemon process" } }
+    defer { let _ = WinApi.close(process) }
+    if windows_sid(process)? != sid { fail Error { message: "The daemon belongs to another user" } }
+    let mode: u32 = 1
+    if WinApi.pipe_state(handle, mut mode, 0, 0) == 0 { fail Error { message: "Cannot configure daemon pipe" } }
+    let request = std.bytes.of_str("${std.json.encode(ControlRequest { command: command.clone() })}\n")
+    let sent: u64 = 0
+    let response = ""
+    let buffer: Vec<u8> = Vec.filled(4096, 0)
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline {
+        if sent < request.len() { sent += pipe_write(handle, request.view_of()[sent..request.len()])? }
+        else {
+            let count = pipe_read(handle, mut buffer)?
+            bytes.push_bytes(buffer.view_of()[0..count])
+            if bytes.len() > 65536 { fail Error { message: "Daemon response exceeded 64 KiB" } }
+            if count > 0 && std.bytes.find_byte(buffer, 0, count, 10) < count {
+                response = bytes.to_str() ?? ""
+                return std.json.decode(response.trim()) catch { _ => fail Error { message: "Invalid daemon response" } }
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+    }
+    fail Error { message: "Timed out waiting for daemon response" }
+}
+
+pub struct WinPipePeer {
+    pub handle: u64
+    pub connected: bool = false
+    pub io: ControlExchange = ControlExchange {}
+}
+
+pub struct WinPipeServer { pub peers: Vec<WinPipePeer> }
+
+pub fn WinPipeServer.open() -> WinPipeServer
+    needs { WinApi, WinCalls, std.Unsafe } fails { Error, AlreadyRunning } {
+    let sid = windows_sid(std.u64.MAX)?
+    let descriptor: u64 = 0
+    let sddl = std.sys.utf8_to_utf16_nul("D:P(A;;GA;;;SY)(A;;GA;;;$sid)")
+    if WinApi.descriptor(sddl, 1, mut descriptor, 0) == 0 { fail Error { message: "Cannot secure daemon pipe" } }
+    defer { let _ = WinApi.local_free(descriptor) }
+    let security = WinSecurity { descriptor }
+    let peers: Vec<WinPipePeer> = []
+    errdefer { for i in 0..peers.len() { let _ = WinApi.close(peers[i].handle) } }
+    for i in 0..8 {
+        let handle = WinApi.create_pipe(std.sys.utf8_to_utf16_nul(windows_pipe_name(sid)),
+            3 | if i == 0 { 0x80000 } else { 0 }, 1 | 8, 8, 65536, 4096, 0, security)
+        if handle == std.u64.MAX {
+            if i == 0 && WinApi.error() == 5 { fail AlreadyRunning {} }
+            fail Error { message: "Cannot create daemon pipe (${WinApi.error()})" }
+        }
+        peers.push(WinPipePeer { handle })
+    }
+    WinPipeServer { peers }
+}
+
+pub fn WinPipeServer.close(move s: WinPipeServer) needs { WinApi } {
+    for peer in s.peers { let _ = WinApi.close(peer.handle) }
+}
+
+priv fn WinPipePeer.tick(mut p: WinPipePeer, mut state: ControlState) -> bool
+    needs { WinApi, WinCalls, std.Unsafe, std.sys.Clock } fails { Error } {
+    if !p.connected {
+        let connected = WinApi.connect_pipe(p.handle, 0)
+        let code = if connected == 0 { WinApi.error() } else { 0 }
+        if code == 536 { return true }
+        if code != 0 && code != 535 { return false }
+        p.connected = true
+        p.io.deadline = std.sys.Clock.now() + CONTROL_TIMEOUT_NS
+    }
+    if p.io.reading() {
+        let buffer: Vec<u8> = Vec.filled(4096 - p.io.rx.len(), 0)
+        let count = pipe_read(p.handle, mut buffer)?
+        p.io.rx.push_bytes(buffer.view_of()[0..count])
+    }
+    if !p.io.advance(mut state, std.sys.Clock.now()) { return false }
+    if !p.io.tx.is_empty() {
+        if p.io.sent < p.io.tx.len() {
+            p.io.sent += pipe_write(p.handle, p.io.tx.view_of()[p.io.sent..p.io.tx.len()])?
+        }
+        // Keep the connection until the client closes it, so DisconnectNamedPipe
+        // cannot discard a reply still waiting in the client's receive buffer.
+        if p.io.sent == p.io.tx.len() {
+            let probe: Vec<u8> = Vec.filled(1, 0)
+            let _ = pipe_read(p.handle, mut probe)?
+        }
+    }
+    true
+}
+
+pub fn WinPipeServer.tick(mut s: WinPipeServer, mut state: ControlState)
+    needs { WinApi, WinCalls, std.Unsafe, std.sys.Clock } {
+    for peer in mut s.peers {
+        let alive = peer.tick(mut state) ?? false
+        if alive && peer.io.stopping {
+            // The daemon exits after this tick. Give the client a bounded chance to
+            // drain its acknowledgement before the server closes the last handle.
+            let deadline = std.sys.Clock.now() + 250000000
+            while alive && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+                alive = peer.tick(mut state) ?? false
+            }
+        }
+        if !alive {
+            let _ = WinApi.disconnect_pipe(peer.handle)
+            peer.connected = false
+            peer.io = ControlExchange {}
+        }
+    }
+}

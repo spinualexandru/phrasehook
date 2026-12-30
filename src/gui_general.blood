@@ -1,0 +1,234 @@
+namespace phrasehook
+
+priv fn gui_service(s: GuiState, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    let running = s.status.ok
+    let paused = running && s.status.paused
+    let state = if !running { "Stopped" } else if paused { "Paused" } else { "Listening" }
+    let dot = v.style(ui.Style { radius: 4.0, bg: .Some(ink(
+        if !running { 0x929cab } else if paused { 0xefbd79 } else { 0x72dca7 })) })
+    v.col("service", gui_card(t)) { mut v =>
+        let layout = if t.stacked { v.open_col("controls", ui.Box.col(12.0)) }
+            else { v.open_row("controls", ui.Box.row(9.0)) }
+        v.col("summary", ui.Box { gap: 6.0 }) { mut v =>
+            v.text("title", "Background service", t.heading)
+            v.row("status", ui.Box.row(8.0)) { mut v =>
+                v.rect("indicator", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
+                let count = s.status.detections_total
+                let noun = if count == 1 { "detection" } else { "detections" }
+                v.text("state", if s.has_status { "$state   ·   $count $noun" } else { "—" }, t.muted)
+            }
+        }
+        v.row("buttons", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            gui_disclosure(mut v, t, "manage", "Manage", s.manage, .Manage)
+            if running {
+                gui_command(mut v, s, "stop", "Stop", "Stopping…", t.button, ["stop"])
+                if paused { gui_command(mut v, s, "resume", "Resume", "Resuming…", t.button, ["resume"]) }
+                else { gui_command(mut v, s, "pause", "Pause", "Pausing…", t.button, ["pause"]) }
+            } else if s.has_status {
+                gui_command(mut v, s, "start", "Start service", "Starting…", t.button,
+                    ["service", "start", "--config", s.path.clone()])
+            }
+        }
+        v.end(move layout)
+        if s.manage {
+            gui_divider(mut v, t, "login-rule")
+            gui_row(mut v, t, "login", "Start at login", "Install the service with this configuration.") { mut v =>
+                let g = if t.tiny { v.open_col("options", ui.Box.col(8.0)) }
+                    else { v.open_row("options", ui.Box { w: .Hug, gap: 8.0 }) }
+                gui_command(mut v, s, "install", "Install & start at login", "Installing…", t.button,
+                    ["service", "install", "--config", s.path.clone()])
+                gui_command(mut v, s, "disable", "Stop & disable", "Disabling…", t.button, ["service", "disable"])
+                v.end(move g)
+            }
+            v.row("service-tools", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+                gui_button(mut v, "refresh", "Refresh status", t.quiet, .Poll)
+                gui_command(mut v, s, "uninstall", "Uninstall service", "Uninstalling…", t.danger, ["service", "uninstall"])
+            }
+        }
+    }
+}
+
+priv fn gui_choices(mut v: ui.View<GuiMessage>, t: GuiTheme, path: str, selected: str, choices: Vec<(str, str)>) {
+    let box = ui.Box { style: t.track, w: .Hug, gap: 2.0, pad: ui.Insets.all(3.0) }
+    let vertical = t.tiny && choices.len() > 2
+    let group = if vertical { v.open_col("options", box) } else { v.open_row("options", box) }
+    for (value, label) in choices {
+        let active = value == selected
+        let off = path == "feedback.sound" && value == "off"
+        // Re-selecting Local or File must leave the typed path intact.
+        let change: GuiMessage = if active { .Noop } else {
+            .Setting { path: path.clone(), value: if off { "null" } else { value.clone() }, string: !off }
+        }
+        v.button_box("choice-$value", label, if vertical { .Fill } else { .Hug }, .Fixed(29.0),
+            if active { t.selected } else { t.segment }, move change)
+        v.describe_radio(active)
+    }
+    v.end(move group)
+}
+
+priv fn gui_path_field(mut v: ui.View<GuiMessage>, t: GuiTheme, path: str, title: str, value: str) {
+    v.field(path, title, value, ui.FieldSpec { style: t.field }) {
+        move text => .Setting { path: path.clone(), value: move text, string: true }
+    }
+}
+
+priv fn gui_number(mut v: ui.View<GuiMessage>, t: GuiTheme, s: GuiState, path: str,
+    title: str, value: str, unit: Option<str> = .None, hint: str = "") {
+    let shown = s.settings.lookup(path) ?? value
+    gui_row(mut v, t, path, title, hint) { mut v =>
+        v.row("control", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.field(path, title, shown, ui.FieldSpec { style: t.field, w: .Fixed(92.0) }) {
+                move text => .Setting { path: path.clone(), value: move text, string: false }
+            }
+            if unit is .Some(text) { v.text_box("unit", text, .Fixed(24.0), .Hug, t.muted) }
+        }
+    }
+}
+
+priv fn gui_audio(s: GuiState, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    let device = gui_string(s, "audio.device", s.config.audio.device)
+    let backend = gui_string(s, "audio.backend", s.config.audio.backend)
+    v.col("audio", gui_card(t)) { mut v =>
+        gui_section(mut v, t, "mic", "Audio input")
+        gui_row(mut v, t, "device", "Microphone", "Use default or enter a device name or ID.") { mut v =>
+            v.row("source", ui.Box { w: if t.stacked { .Fill } else { .Fixed(340.0) }, gap: 8.0, align: .Center }) { mut v =>
+                gui_path_field(mut v, t, "audio.device", "Microphone device", device)
+                if s.devices.is_empty() {
+                    gui_command(mut v, s, "devices", "Find devices", "Scanning…", t.button, ["devices"])
+                } else { gui_button(mut v, "hide", "Hide devices", t.button, .HideDevices) }
+            }
+        }
+        if !s.devices.is_empty() {
+            v.col("sources", ui.Box { style: t.track, pad: ui.Insets.all(12.0), gap: 6.0 }) { mut v =>
+                for line in s.devices.lines() {
+                    let parts = line.split("\t")
+                    if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+                        let id = if std.os.target() is .Windows { parts[0] } else { parts[1] }
+                        v.button_box("device-$id", parts[1], .Fill, .Hug, if id == device { t.selected } else { t.quiet },
+                            .Setting { path: "audio.device", value: id.clone(), string: true })
+                    } else { v.label_styled(line, t.muted) }
+                }
+            }
+        }
+        gui_divider(mut v, t, "backend-line")
+        gui_row(mut v, t, "backend", "Audio backend", "Auto picks an available audio system.") { mut v =>
+            let options: Vec<(str, str)> = if std.os.target() is .Windows {
+                [("auto", "Auto"), ("wasapi", "WASAPI")]
+            } else {
+                [("auto", "Auto"), ("pipewire", "PipeWire"), ("pulse", "PulseAudio"), ("alsa", "ALSA")]
+            }
+            gui_choices(mut v, t, "audio.backend", backend, options)
+        }
+    }
+}
+
+priv fn gui_engine(s: GuiState, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    let e = s.config.engine
+    let model = gui_string(s, "engine.model", e.model)
+    let local = model != "gigaspeech-en" && model != "zh-en"
+    let tag = "download-$model"
+    let installed = !local && s.installed.contains(model) && !s.pending.contains(tag)
+    let vad = (s.settings.lookup("vad.enabled") ?? "${s.config.vad.enabled}") == "true"
+    v.col("engine", gui_card(t)) { mut v =>
+        gui_section(mut v, t, "wave", "Recognition")
+        let detail = if local { "Use an existing model directory." } else if model == "zh-en" {
+            "Zipformer bilingual model, 31 MB."
+        } else { "GigaSpeech English model, 16 MB." }
+        gui_row(mut v, t, "model", "Speech model", detail) { mut v =>
+            let g = if t.tiny { v.open_col("model-options", ui.Box.col(8.0)) }
+                else { v.open_row("model-options", ui.Box { w: .Hug, gap: 8.0, align: .Center }) }
+            gui_choices(mut v, t, "engine.model", if local { "" } else { model },
+                [("gigaspeech-en", "English"), ("zh-en", "Chinese + English"), ("", "Local")])
+            if installed {
+                let ready = v.style(ui.Style { color: .Some(ink(0x9fe0bb)),
+                    font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD, align: .Center } })
+                v.text_box("installed", "Installed", .Fixed(88.0), .Hug, ready)
+                v.describe_live_polite()
+            } else if !local {
+                gui_command(mut v, s, tag, "Download", "Downloading…", t.button, ["model", "download", model.clone()])
+            }
+            v.end(move g)
+        }
+        if local { gui_path_field(mut v, t, "engine.model", "Model directory", model) }
+        gui_divider(mut v, t, "cooldown-line")
+        gui_number(mut v, t, s, "engine.cooldown", "Phrase cooldown", "${e.cooldown}", .Some("s"),
+            "Wait before triggering the same phrase again.")
+        gui_divider(mut v, t, "vad-line")
+        gui_row(mut v, t, "vad", "Voice activity detection", "Only run recognition while someone is speaking.") { mut v =>
+            v.row("controls", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                if installed && vad && !s.installed.contains("silero-vad") {
+                    gui_command(mut v, s, "download-vad", "Install VAD", "Installing…", t.button, ["model", "download", model.clone()])
+                }
+                gui_switch(mut v, "vad", "Voice activity detection", vad,
+                    .Setting { path: "vad.enabled", value: "${!vad}", string: false })
+            }
+        }
+    }
+}
+
+priv fn gui_feedback(s: GuiState, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    let raw = s.settings.lookup("feedback.sound") ?? std.json.encode(s.config.feedback.sound)
+    let sound = std.json.decode<str>(raw) ?? "off"
+    let custom = raw != "null" && sound != "chime" && sound != "ding" && sound != "pop"
+    let notify = (s.settings.lookup("feedback.notify") ?? "${s.config.feedback.notify}") == "true"
+    v.col("feedback", gui_card(t)) { mut v =>
+        gui_section(mut v, t, "bell", "Feedback")
+        gui_row(mut v, t, "sound", "Detection sound", "") { mut v =>
+            gui_choices(mut v, t, "feedback.sound", if custom { "" } else { sound },
+                [("off", "Off"), ("chime", "Chime"), ("ding", "Ding"), ("pop", "Pop"), ("", "File")])
+        }
+        if custom {
+            v.text("path-label", "Sound file path", t.muted)
+            gui_path_field(mut v, t, "feedback.sound", "Sound file path", sound)
+        }
+        gui_divider(mut v, t, "notify-line")
+        gui_row(mut v, t, "notifications", "Desktop notifications", "") { mut v =>
+            gui_switch(mut v, "notify", "Desktop notifications", notify,
+                .Setting { path: "feedback.notify", value: "${!notify}", string: false })
+        }
+    }
+}
+
+priv fn gui_advanced(s: GuiState, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    let a = s.config.audio
+    let e = s.config.engine
+    let vad = s.config.vad
+    v.col("advanced", gui_card(t)) { mut v =>
+        gui_disclosure(mut v, t, "advanced-toggle", "Advanced settings", s.advanced, .Advanced)
+        if s.advanced {
+            gui_divider(mut v, t, "advanced-line")
+            v.text("engine-title", "Recognition", t.heading)
+            gui_row(mut v, t, "precision", "Model precision", "INT8 uses less CPU. FP32 uses full precision.") { mut v =>
+                gui_choices(mut v, t, "engine.precision", gui_string(s, "engine.precision", e.precision),
+                    [("int8", "INT8"), ("fp32", "FP32")])
+            }
+            gui_number(mut v, t, s, "engine.keywords_threshold", "Detection threshold (0–1)", "${e.keywords_threshold}")
+            gui_number(mut v, t, s, "engine.keywords_score", "Keyword boost", "${e.keywords_score}")
+            gui_number(mut v, t, s, "engine.global_cooldown", "Global cooldown", "${e.global_cooldown}", .Some("s"))
+            gui_number(mut v, t, s, "engine.num_threads", "Inference threads", "${e.num_threads}")
+            gui_number(mut v, t, s, "engine.max_active_paths", "Active decoder paths", "${e.max_active_paths}")
+            gui_number(mut v, t, s, "engine.num_trailing_blanks", "Trailing blanks", "${e.num_trailing_blanks}")
+            gui_divider(mut v, t, "voice-line")
+            v.text("voice-title", "Voice activity detection", t.heading)
+            gui_number(mut v, t, s, "vad.threshold", "Voice activity threshold (0–1)", "${vad.threshold}")
+            gui_number(mut v, t, s, "vad.pre_roll_ms", "Pre-roll", "${vad.pre_roll_ms}", .Some("ms"))
+            gui_number(mut v, t, s, "vad.hangover_ms", "Hangover", "${vad.hangover_ms}", .Some("ms"))
+            gui_number(mut v, t, s, "vad.min_speech_duration", "Minimum speech", "${vad.min_speech_duration}", .Some("s"))
+            gui_number(mut v, t, s, "vad.min_silence_duration", "Minimum silence", "${vad.min_silence_duration}", .Some("s"))
+            gui_number(mut v, t, s, "vad.num_threads", "Voice detection threads", "${vad.num_threads}")
+            gui_divider(mut v, t, "audio-line")
+            v.text("audio-title", "Audio capture", t.heading)
+            gui_number(mut v, t, s, "audio.sample_rate", "Sample rate", "${a.sample_rate}", .Some("Hz"))
+            gui_number(mut v, t, s, "audio.chunk_ms", "Chunk duration", "${a.chunk_ms}", .Some("ms"))
+            gui_number(mut v, t, s, "audio.reconnect_delay", "Reconnect delay", "${a.reconnect_delay}", .Some("s"))
+        }
+    }
+}
+
+priv fn gui_general(s: GuiState, t: GuiTheme, mut v: ui.View<GuiMessage>) {
+    gui_service(s, t, mut v)
+    gui_audio(s, t, mut v)
+    gui_engine(s, t, mut v)
+    gui_feedback(s, t, mut v)
+    gui_advanced(s, t, mut v)
+}

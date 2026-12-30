@@ -10,7 +10,7 @@
 ;   settings and downloaded models.
 ;
 ; packaging/windows/build.ps1 compiles it:
-;   ISCC.exe /DAppVersion=<version> /DArch=<x64|arm64> /DTarget=<rust target> /DBinDir=<dir>
+;   ISCC.exe /DAppVersion=<version> /DArch=<x64|arm64> /DTarget=<platform triple> /DBinDir=<dir>
 ;            /DOutputDir=<dir> phrasehook.iss
 
 #ifndef AppVersion
@@ -20,7 +20,7 @@
   #error Define Arch: x64 or arm64
 #endif
 #ifndef Target
-  #error Define Target, the Rust target triple, e.g. /DTarget=x86_64-pc-windows-msvc
+  #error Define Target, the platform triple, e.g. /DTarget=x86_64-pc-windows-msvc
 #endif
 #ifndef BinDir
   #error Define BinDir, the folder holding the release phrasehook.exe and phrasehookw.exe
@@ -39,8 +39,7 @@
 #endif
 
 #define Root AddBackslash(SourcePath) + "..\.."
-; The same as phrasehook_core::util::APP_USER_MODEL_ID: ties the Start menu shortcut to the
-; settings window on the taskbar, and to the notifications.
+; Keep the Start menu shortcut ID in sync with the toast notifier in src/actions.blood.
 #define AppUserModelID "io.github.spinualexandru.phrasehook"
 #define Repo "https://github.com/spinualexandru/phrasehook"
 
@@ -82,6 +81,8 @@ Source: "{#BinDir}\phrasehookw.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\third-party\*"; DestDir: "{app}\third-party"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{autoprograms}\phrasehook"; Filename: "{app}\phrasehookw.exe"; Comment: "Choose your wake phrases and what they do"; AppUserModelID: "{#AppUserModelID}"

@@ -1,0 +1,43 @@
+namespace phrasehook
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, ui.WindowHost,
+        WinApi, WinCalls, std.Unsafe } {
+        if std.os.target() is .Windows {
+            let args = std.os.args()
+            let executable = std.text.lower(std.sys.Process.self_path() ?? "")
+            if executable.ends_with("phrasehookw.exe") || (!args.is_empty() && args[0] == "__supervise") {
+                let forwarded = if !args.is_empty() && args[0] == "__supervise" { args.slice(1, args.len()) } else { args }
+                return run_launcher(forwarded) catch {
+                    Error { message } => { std.sys.Stdio.eprintln(message)
+                        1 },
+                    std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("Launcher error ($kind): $path")
+                        1 },
+                }
+            }
+        }
+        provide { http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)) } {
+            let command: CommandLine = cli.parse(std.os.args()) catch { usage => return cli.report(move usage) }
+            // A windowless supervisor discards stderr. Keep startup and runtime failures
+            // in the same log as successful daemon events.
+            let log = match command {
+                .Run { log_file, .. } => expand_user(log_file),
+                _ => "",
+            }
+            run_cli(command) catch {
+                Error { message } => { log_line(log, message)
+                    1 },
+                AlreadyRunning {} => { log_line(log, "Another phrasehook daemon is already running")
+                    3 },
+                std.sys.IoError { kind, path } => { log_line(log, "I/O error ($kind): $path")
+                    1 },
+                std.Malformed { at } => { log_line(log, "Malformed data at byte $at")
+                    1 },
+                audio.Error { .. } => { log_line(log, "Invalid audio file")
+                    1 },
+                onnxrt.Error { message } => { log_line(log, "ONNX inference failed: $message")
+                    1 },
+            }
+        }
+    }
+}

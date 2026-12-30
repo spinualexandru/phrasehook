@@ -1,0 +1,61 @@
+namespace phrasehook
+
+test "Windows launcher locates the CLI next to itself without relying on PATH" {
+    assert(windows_sibling(r"C:\Program Files\Phrasehook\phrasehookw.exe", "phrasehook.exe")?
+        == r"C:\Program Files\Phrasehook\phrasehook.exe")
+    assert(windows_sibling(r"C:\phrasehook.exe", "phrasehookw.exe")? == r"C:\phrasehookw.exe")
+    assert(windows_sibling(r"\\server\shared\bin\phrasehook.exe", "phrasehookw.exe")?
+        == r"\\server\shared\bin\phrasehookw.exe")
+    assert((try windows_sibling("phrasehook.exe", "phrasehookw.exe")).is_err())
+    assert(parent_dir("config.toml") == ".")
+}
+
+test "Windows service preserves installed startup arguments across upgrades" {
+    let exe = r"C:\Apps\Phrasehook\phrasehookw.exe"
+    let config = r"D:\My Settings\François.json"
+    let log = r"D:\Test logs\daemon.log"
+    let args = ["run", "--log-file", log.clone(), "--config", config.clone(), "--no-hot-reload"]
+    let entry = windows_startup([exe.clone(), "run", "--log-file", log.clone(), "--config", config.clone(), "--no-hot-reload"])?
+    assert(entry.command.program == exe && entry.command.args == args)
+    assert(entry.config == config && entry.log_file == log)
+    let fallback = windows_startup([r"C:\Apps\phrasehook.exe", "__supervise", "run", "--log-file", log])?
+    assert(fallback.config.is_empty() && fallback.command.args[0] == "__supervise")
+    assert(windows_ready(Status { config_path: "d:/my settings/François.json" }, config)?)
+    assert(!windows_ready(Status { config_path: config.clone(), pid: 7, ok: false }, config)?)
+    assert((try windows_ready(Status { config_path: "D:/different.json" }, config)).is_err())
+}
+
+test "Windows service rejects unusable startup commands before restart" {
+    let exe = r"C:\Program Files\Phrasehook\phrasehookw.exe"
+    assert((try windows_startup([])).is_err())
+    assert((try windows_startup(["phrasehook.exe", "run"])).is_err())
+    assert((try windows_startup([r"C:\Apps\other.exe", "run"])).is_err())
+    assert((try windows_startup([exe.clone(), "gui"])).is_err())
+    assert((try windows_startup([exe.clone(), "run", "--config"])).is_err())
+    assert((try windows_startup([exe, "__supervise"])).is_err())
+}
+
+@target(os: "windows")
+test "Windows startup command line roundtrips through shell32" {
+    provide { WinApi, std.Unsafe } {
+        let argv: Vec<str> = [r"C:\Program Files\phrasehookw.exe", "run", "--config", r"C:\My Settings\設定.toml"]
+        let cmd = argv_command(argv)?
+        assert(windows_split_run_line(std.sys.win_command_line_for(cmd))? == argv)
+        assert(parent_dir(argv[3]) == r"C:\My Settings")
+    }
+}
+
+@target(os: "linux")
+test "service executable ignores unrelated AppImage environment and stale mounts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/usr/bin")?
+        std.sys.write_text("/app/usr/bin/phrasehook", "mounted")?
+        std.sys.write_text("/phrasehook", "installed")?
+        std.sys.write_text("/phrasehook.AppImage", "persistent")?
+        assert(running_executable("/app/usr/bin/phrasehook", "/app/", "/phrasehook.AppImage") == .Some("/phrasehook.AppImage"))
+        assert(running_executable("/app/usr/bin/phrasehook", "/ap", "/phrasehook.AppImage") == .Some("/app/usr/bin/phrasehook"))
+        assert(running_executable("/app/usr/bin/phrasehook", "/app", "/gone").is_none())
+        assert(running_executable("/phrasehook", "/app", "/phrasehook.AppImage") == .Some("/phrasehook"))
+        assert(running_executable("/phrasehook (deleted)", "", "") == .Some("/phrasehook"))
+    }
+}

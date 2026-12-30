@@ -1,0 +1,131 @@
+namespace phrasehook
+
+test "control replies change pause state only when needed" {
+    let c = ControlState {}
+    c.status.pid = 42
+    let .Some(status) = c.reply(r#"{"command":"status"}"#) else { assert false
+        return }
+    assert(status.pid == 42 && !status.paused && !c.reset)
+    let .Some(paused) = c.reply(r#"{"command":"pause"}"#) else { assert false
+        return }
+    assert(paused.paused && c.reset)
+    c.reset = false
+    c.reply(r#"{"command":"pause"}"#)
+    assert(!c.reset)
+    c.reply(r#"{"command":"toggle"}"#)
+    assert(!c.status.paused && c.reset)
+    assert(c.reply(r#"{"command":"reload"}"#).is_none())
+    assert(c.reload)
+    let .Some(bad) = c.reply(r#"{"command":"unknown"}"#) else { assert false
+        return }
+    assert(!bad.ok && !c.stop)
+    c.reply(r#"{"command":"stop"}"#)
+    assert(c.stop)
+}
+
+test "action argv templates environment and cwd preserve shell boundaries" {
+    let context: Map<str, str> = Map.new()
+    context.insert("name", "O'Neil $(do-not-run)")
+    let job = ActionJob { actions: [], context, env: Map.new(), home: "/home/test", sounds: "/sounds", player: "", dry_run: true }
+    let action = parse_action(std.json.Value.parse(r#"{"args":["tool","{{name}}"],"cwd":"~/work","env":{"NAME":"{{name}}"}}"#)?)?
+    let cmd = action_command(action, job)?
+    assert(cmd.program == "tool")
+    assert(cmd.args == ["O'Neil $(do-not-run)"])
+    assert(cmd.cwd == "/home/test/work")
+    assert((cmd.env ?? []).contains("NAME=O'Neil $(do-not-run)"))
+    assert(action_preview(action, job) == r#"["tool","O'Neil $(do-not-run)"]"#)
+}
+
+test "rendered action previews include destinations without headers and overrides" {
+    let job = ActionJob { actions: [], context: Map.new(), env: Map.new(), home: "/", sounds: "/", player: "", dry_run: true }
+    job.context.insert("name", "Newton")
+    let shell = Action { kind: "command", command: .Some("echo {{name|upper}}") }
+    assert(action_preview(shell, job) == "echo NEWTON")
+    let webhook = Action { kind: "webhook", method: "put", url: .Some("https://example.test/{{name}}") }
+    webhook.headers.insert("Authorization", "secret")
+    assert(action_preview(webhook, job) == "PUT https://example.test/Newton")
+    let notify = Action { kind: "notify", body: "{{name}} detected" }
+    assert(action_preview(notify, job) == "phrasehook - Newton detected")
+    assert(action_preview(Action { kind: "sound", sound: "{{name}}.wav" }, job) == "Newton.wav")
+}
+
+test "webhook bodies keep string payloads as text and structured payloads as JSON" {
+    let job = ActionJob { actions: [], context: Map.new(), env: Map.new(), home: "/", sounds: "/", player: "", dry_run: true }
+    job.context.insert("name", "Newton")
+    let action = Action { kind: "webhook", url: .Some("https://example.test/"), payload: .Str("Hi {{name}}") }
+    let text = webhook_request(action, job)?
+    assert(text.body == .Text { data: "Hi Newton" })
+    assert(text.body.default_content_type() == .Some("text/plain; charset=utf-8"))
+    action.headers.insert("Content-Type", "application/custom")
+    let explicit = webhook_request(action, job)?
+    assert(explicit.headers.get("content-type") == .Some("application/custom"))
+    action.payload = std.json.Value.parse(r#"{"who":"{{name}}"}"#)?
+    let object = webhook_request(action, job)?
+    assert(object.body == .Json { data: r#"{"who":"Newton"}"# })
+    action.payload = .Null
+    assert(webhook_request(action, job)?.body.default_content_type() == .Some("application/json"))
+}
+
+test "dry run never executes process or sends a webhook" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        provide { http.Client.Reactor(http.ClientReactorConfig.default()) } {
+            let job = ActionJob { actions: [], context: Map.new(), env: Map.new(), home: "/", sounds: "/", player: "", dry_run: true }
+            let children = Vec.new_linear<ActionChild>()
+            defer { finish_children(move children) }
+            execute_action(Action { kind: "command", args: .Some(["/definitely/not/a/program"]) }, job, mut children)?
+            execute_action(Action { kind: "webhook", url: .Some("invalid://must-not-send") }, job, mut children)?
+            assert(children.is_empty())
+        }
+    }
+}
+
+@target(os: "linux")
+test "reaping a finished shell preserves its background descendants and logs failed actions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+        provide { http.Client.Reactor(http.ClientReactorConfig.default()) } {
+            let temp = std.test.TempDir.with_prefix("phrasehook-actions-")?
+            defer { temp.close()? }
+            let log = temp.join("actions.log")?
+            let job = ActionJob { actions: [], context: Map.new(), env: Map.new(), home: "/", sounds: "/", player: "",
+                dry_run: false, log_file: log.clone() }
+            let children = Vec.new_linear<ActionChild>()
+            defer { finish_children(move children) }
+            // Opening a FIFO for writing waits until the test opens its reader.
+            let fifo = temp.join("survived")?
+            let _ = run_command(["mkfifo", fifo.clone()])?
+            let script = "(echo done > survived) &"
+            job.actions.push(Action { kind: "command", cwd: .Some(temp.path().clone()), command: .Some(script) })
+            job.actions.push(Action { kind: "command", command: .Some("exit 7") })
+            job.actions.push(Action { kind: "command", background: false, command: .Some("echo oops >&2; exit 4") })
+            execute_job(job, mut children)
+            assert(children.len() == 2)
+            for pending in mut children { assert(pending.child.wait_within(5000000000)?.is_some()) }
+            reap_children(mut children)
+            assert(children.is_empty())
+            let reader = argv_command(["cat", fifo])?
+            reader.timeout_ns = 5000000000
+            assert(std.sys.Process.run_status(reader)?.stdout.trim() == "done")
+            let messages = std.sys.Fs.read_text(log)?
+            assert(messages.contains("exited with code 7"))
+            assert(messages.contains("exited with code 4: oops"))
+        }
+    }
+}
+
+test "capture tools get literal device names and configured sample rate" {
+    let cfg = AudioConfig { device: "microphone with spaces", sample_rate: 48000, chunk_ms: 32 }
+    let pipe = capture_command(cfg, "pipewire")?
+    assert(pipe.program == "pw-cat" && pipe.args.contains("microphone with spaces") && pipe.args.contains("48000"))
+    let pulse = capture_command(cfg, "pulse")?
+    assert(pulse.args.contains("--device=microphone with spaces"))
+    assert(pulse.args.contains("--format=float32le"))
+}
+
+test "CLI parses negated options and rejects unknown switches" {
+    let init: CommandLine = cli.parse(["init", "--no-download", "-c", "/config.toml"])?
+    assert(init is .Init { config, download, .. } && config == "/config.toml" && !download)
+    let run: CommandLine = cli.parse(["run", "--no-hot-reload"])?
+    assert(run is .Run { hot_reload, .. } && !hot_reload)
+    let invalid = try cli.parse<CommandLine>(["test", "--not-an-option"])
+    assert(invalid.is_err())
+}

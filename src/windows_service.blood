@@ -1,0 +1,202 @@
+namespace phrasehook
+
+priv const WINDOWS_RUN_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Run"
+priv const WINDOWS_APPROVED_KEY: str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+priv const SERVICE_MISSING: str = "Phrasehook is not installed as a service. Run 'phrasehook service install'."
+
+priv fn windows_log_path() -> str needs { std.sys.Env } {
+    std.path.join_in(.Windows, data_dir(), r"logs\daemon.log")
+}
+
+/// Read REG_SZ directly. Redirected reg.exe output uses the console code page
+/// and can lose non-ASCII names in the installed executable or config path.
+priv fn installed_run_line() -> Option<str> needs { WinApi } fails { Error } {
+    let line: Vec<u16> = Vec.filled(32768, 0)
+    let size: u32 = 65536
+    let result = WinApi.registry_get(0xffffffff80000001, std.sys.utf8_to_utf16_nul(WINDOWS_RUN_KEY),
+        std.sys.utf8_to_utf16_nul("phrasehook"), 2, 0, mut line, mut size)
+    if result == 2 || result == 3 { return .None }
+    if result != 0 { fail Error { message: "Cannot read the Phrasehook startup entry ($result)" } }
+    let text = std.sys.utf16_to_utf8(line) catch { _ => fail Error { message: "Invalid UTF-16 in the startup entry" } }
+    .Some(text)
+}
+
+priv fn windows_split_run_line(line: str) -> Vec<str> needs { WinApi, std.Unsafe } fails { Error } {
+    if line.trim().is_empty() { fail Error { message: SERVICE_MISSING.clone() } }
+    let count: i32 = 0
+    let raw = WinApi.argv(std.sys.utf8_to_utf16_nul(line.trim()), mut count)
+    if raw == 0 { fail Error { message: "Cannot read the Phrasehook startup arguments" } }
+    defer { let _ = WinApi.local_free(raw) }
+    let pointers = std.ffi.Ptr.from_raw<u64>(raw)
+    let args: Vec<str> = []
+    for i in 0..count.to_u64() { args.push(win_text(pointers.read_at(i))) }
+    args
+}
+
+priv struct WindowsStartup {
+    command: std.sys.Command
+    config: str
+    log_file: str
+}
+
+/// Older installations may omit --config or put --log-file first. Preserve
+/// the installed argument vector and validate it with the daemon's own parser.
+priv fn windows_startup(argv: Vec<str>) -> WindowsStartup fails { Error } {
+    if argv.len() < 2 { fail Error { message: SERVICE_MISSING.clone() } }
+    let exe = argv[0]
+    let name = std.text.lower(std.path.file_name_in(.Windows, exe) ?? "")
+    if !std.path.is_fully_qualified_win(exe) || (name != "phrasehookw.exe" && name != "phrasehook.exe") {
+        fail Error { message: "Invalid Phrasehook startup executable: $exe" }
+    }
+    let first: u64 = if argv[1] == "__supervise" { 2 } else { 1 }
+    let invalid = Error { message: "Invalid startup command. Run 'phrasehook service install' again." }
+    let parsed: CommandLine = cli.parse(argv.slice(first, argv.len())) catch { _ => fail invalid }
+    let .Run { config, log_file, .. } = parsed else { fail invalid }
+    WindowsStartup { command: argv_command(argv)?, config, log_file }
+}
+
+priv fn installed_startup() -> WindowsStartup needs { WinApi, std.Unsafe, std.sys.Fs } fails { Error } {
+    let line = installed_run_line()? ?? fail Error { message: SERVICE_MISSING.clone() }
+    let entry = windows_startup(windows_split_run_line(line)?)?
+    let program = entry.command.program
+    if !service_file_exists(program) { fail Error { message: "Installed executable not found: $program" } }
+    if std.text.lower(program).ends_with("phrasehookw.exe") {
+        let cli = windows_sibling(program, "phrasehook.exe")?
+        if !service_file_exists(cli) { fail Error { message: "Installed executable not found: $cli" } }
+    }
+    entry
+}
+
+priv fn set_windows_startup(enable: bool) needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let _ = run_command(["reg.exe", "ADD", WINDOWS_APPROVED_KEY.clone(), "/v", "phrasehook", "/t", "REG_BINARY", "/d",
+        if enable { "020000000000000000000000" } else { "030000000000000000000000" }, "/f"])?
+}
+
+priv fn windows_daemon_status() -> Option<Status>
+    needs { WinApi, WinCalls, std.Unsafe, std.sys.Clock } {
+    // A daemon loading its models reports a PID with ok=false. It can already
+    // be stopped and must not be mistaken for an absent daemon.
+    try windows_send_control("status", 1000000000)
+}
+
+priv fn stop_windows_daemon() needs { WinApi, WinCalls, std.Unsafe, std.sys.Clock } fails { Error } {
+    let event = supervisor_stop_event()
+    if event == 0 { fail Error { message: "Cannot signal the supervisor" } }
+    defer { let _ = WinApi.close(event) }
+    if WinApi.set_event(event) == 0 { fail Error { message: "Cannot stop the supervisor" } }
+    let process: u64 = 0
+    defer { if process != 0 { let _ = WinApi.close(process) } }
+    if windows_daemon_status() is .Some(status) {
+        // Hold the process while asking it to exit, so an installer cannot
+        // race the small interval between the pipe closing and process exit.
+        process = WinApi.open_process(0x00100000, 0, status.pid)
+        let reply = windows_send_control("stop", 3000000000) catch { err => Status { ok: false, error: err.message } }
+        if !reply.ok && windows_daemon_status().is_some() { fail Error { message: "Cannot stop the daemon: ${reply.error}" } }
+    }
+    let mutex = supervisor_mutex()
+    if mutex == 0 { fail Error { message: "Cannot wait for the supervisor" } }
+    defer { let _ = WinApi.close(mutex) }
+    let woke = WinApi.wait(mutex, 15000)
+    if woke != 0 && woke != 128 { fail Error { message: "Timed out stopping the supervisor" } }
+    let _ = WinApi.release_mutex(mutex)
+    if process != 0 && WinApi.wait(process, 10000) != 0 { fail Error { message: "Timed out stopping the daemon" } }
+    if windows_daemon_status().is_some() { fail Error { message: "The daemon is still running" } }
+}
+
+priv fn windows_ready(status: Status, config: str) -> bool fails { Error } {
+    if std.text.lower(std.path.normalize_in(.Windows, status.config_path)) != std.text.lower(std.path.normalize_in(.Windows, config)) {
+        fail Error { message: "A daemon is already running with ${status.config_path}. Run 'phrasehook service restart' to use $config." }
+    }
+    status.ok
+}
+
+priv fn start_windows_daemon(entry: WindowsStartup, config: str)
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, WinApi, WinCalls, std.Unsafe }
+    fails { Error, std.sys.IoError } {
+    let launchers = Vec.new_linear<std.sys.IoChild>()
+    defer { launchers.drain_with { move child =>
+        detach_child(move child) catch { e => std.sys.Stdio.eprintln("Cannot detach the launcher: ${e.kind}") }
+    } }
+    if windows_daemon_status() is .Some(status) {
+        if windows_ready(status, config)? { return }
+    } else {
+        let cmd = entry.command.clone()
+        cmd.cwd = std.sys.home_dir() ?? ""
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+        })?
+        launchers.push_linear(move child)
+    }
+    let log = if entry.log_file.is_empty() { windows_log_path() } else { entry.log_file.clone() }
+    let hint = "See 'phrasehook service logs' ($log)."
+    let deadline = std.sys.Clock.now() + 15000000000
+    while std.sys.Clock.now() < deadline {
+        if !launchers.is_empty() && launchers[0].try_wait()?.is_some() {
+            fail Error { message: "The startup process exited before the daemon was ready. $hint" }
+        }
+        if windows_daemon_status() is .Some(status) && windows_ready(status, config)? { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200000000 })
+    }
+    fail Error { message: "The daemon was not ready within 15 seconds. $hint" }
+}
+
+priv fn windows_service(verb: str, config: str, enable: bool, start: bool) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+        http.Client, WinApi, WinCalls, std.Unsafe } fails { Error, std.sys.IoError, std.Malformed, onnxrt.Error } {
+    let run_key = "HKCU\\$WINDOWS_RUN_KEY"
+    if verb == "install" {
+        let exe = daemon_executable()?
+        let launcher = windows_sibling(exe, "phrasehookw.exe")?
+        let has_launcher = service_file_exists(launcher)
+        let log = windows_log_path()
+        let argv: Vec<str> = if has_launcher { [launcher] } else { [exe, "__supervise"] }
+        for arg in ["run", "--config", config.clone(), "--log-file", log.clone()] { argv.push(arg.clone()) }
+        let entry = windows_startup(argv)?
+        std.sys.Fs.make_dir_all(parent_dir(log))?
+        run_command(["reg.exe", "ADD", run_key.clone(), "/v", "phrasehook", "/t", "REG_SZ", "/d",
+            std.sys.win_command_line_for(entry.command), "/f"])?
+        set_windows_startup(enable)?
+        if start {
+            stop_windows_daemon()?
+            start_windows_daemon(entry, config)?
+        }
+        return "Installed phrasehook login startup"
+    }
+    if verb == "stop" {
+        stop_windows_daemon()?
+        return "Stopped"
+    }
+    if verb == "uninstall" {
+        if installed_run_line()?.is_some() {
+            stop_windows_daemon()?
+            run_command(["reg.exe", "DELETE", run_key.clone(), "/v", "phrasehook", "/f"])?
+        }
+        let cmd = argv_command(["reg.exe", "DELETE", WINDOWS_APPROVED_KEY.clone(), "/v", "phrasehook", "/f"])?
+        std.sys.Process.run_status(cmd)?
+        return "Removed phrasehook login startup"
+    }
+    if verb == "start" || verb == "restart" || verb == "enable" {
+        let entry = installed_startup()?
+        // The daemon reports its original path, including any symlink, while
+        // prepare_service resolves that path for validation.
+        let expected = config_path(entry.config)?
+        let home = std.sys.home_dir() ?? "."
+        prepare_service(std.path.join_in(.Windows, home, expected), true)?
+        if !entry.log_file.is_empty() {
+            let log = std.path.join_in(.Windows, home, expand_user(entry.log_file))
+            std.sys.Fs.make_dir_all(parent_dir(log))?
+        }
+        if verb == "restart" { stop_windows_daemon()? }
+        if verb == "enable" { set_windows_startup(true)? }
+        start_windows_daemon(entry, expected)?
+        return "Started phrasehook"
+    }
+    if verb == "disable" {
+        if installed_run_line()?.is_none() { fail Error { message: SERVICE_MISSING.clone() } }
+        set_windows_startup(false)?
+        stop_windows_daemon()?
+        return "Startup disabled"
+    }
+    if verb == "status" { return std.json.encode(windows_send_control("status", 2000000000)?) }
+    fail Error { message: "Unknown service command: $verb" }
+}

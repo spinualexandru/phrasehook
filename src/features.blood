@@ -1,0 +1,91 @@
+/// Streaming 16 kHz, 80-bin log-mel features for the sherpa Zipformer exports.
+/// Kaldi conventions: 25 ms Povey window, 10 ms shift, reflected edges,
+/// DC removal, 0.97 pre-emphasis, power spectrum, 20–7600 Hz.
+namespace phrasehook
+
+priv struct MelBin {
+    pub first: u64
+    pub weights: Vec<f32>
+}
+
+pub struct Features {
+    priv samples: Vec<f32> = []
+    priv start: i64 = -120
+    priv window: Vec<f32>
+    priv bins: Vec<MelBin>
+    priv real: Vec<f32> = Vec.filled(512, 0.0)
+    priv imaginary: Vec<f32> = Vec.filled(512, 0.0)
+}
+
+pub fn Features.new() -> Features {
+    let window: Vec<f32> = []
+    for i in 0..400 {
+        let w = 0.5 - 0.5 * (2.0 * std.f64.PI * i.to_f64() / 399.0).cos()
+        window.push(w.pow(0.85).to_f32())
+    }
+    let bins: Vec<MelBin> = []
+    let low: f32 = 1127.0 * std.f32.ln(1.0 + 20.0 / 700.0)
+    let high: f32 = 1127.0 * std.f32.ln(1.0 + 7600.0 / 700.0)
+    let delta = (high - low) / 81.0
+    for i in 0..80 {
+        let left = low + i.to_f32() * delta
+        let center = left + delta
+        let right = center + delta
+        let weights: Vec<f32> = []
+        let first: u64 = 0
+        for k in 0..256 {
+            let mel: f32 = 1127.0 * (1.0 + (k.to_f32() * 31.25) / 700.0).ln()
+            if mel <= left || mel >= right { continue }
+            if weights.is_empty() { first = k }
+            weights.push(if mel <= center { (mel - left) / (center - left) }
+                else { (right - mel) / (right - center) })
+        }
+        bins.push(MelBin { first, weights })
+    }
+    Features { window, bins }
+}
+
+pub fn Features.reset(mut f: Features) {
+    f.samples.clear()
+    f.start = -120
+}
+
+pub fn Features.accept(mut f: Features, samples: [f32]) -> Vec<f32> {
+    for x in samples { f.samples.push(x) }
+    let out: Vec<f32> = []
+    while f.start + 400 <= f.samples.len().to_i64() {
+        let mean: f32 = 0.0
+        for i in 0..400 {
+            let j = f.start + i.to_i64()
+            let index = if j < 0 { (-j - 1).to_u64() } else { j.to_u64() }
+            let x = f.samples[index]
+            f.real[i] = x
+            mean += x
+        }
+        mean /= 400.0
+        for i in 0..400 { f.real[i] -= mean }
+        let i: u64 = 400
+        while i > 1 {
+            i -= 1
+            f.real[i] -= 0.97 * f.real[i - 1]
+        }
+        f.real[0] *= 0.03
+        for j in 0..400 { f.real[j] *= f.window[j] }
+        for j in 400..512 { f.real[j] = 0.0 }
+        for j in 0..512 { f.imaginary[j] = 0.0 }
+        audio.fft_radix2_inplace(mut f.real, mut f.imaginary, 512)
+        for j in 0..256 { f.real[j] = f.real[j] * f.real[j] + f.imaginary[j] * f.imaginary[j] }
+        for bin in f.bins {
+            let energy: f32 = 0.0
+            for j in 0..bin.weights.len() { energy += bin.weights[j] * f.real[bin.first + j] }
+            out.push(std.num.max(energy, 1.1920929e-7).ln())
+        }
+        f.start += 160
+    }
+    if f.start > 0 {
+        let drop = f.start.to_u64()
+        f.samples = f.samples.slice(drop, f.samples.len())
+        f.start = 0
+    }
+    out
+}

@@ -11,7 +11,7 @@
 #                       "gh-releases-zsync|owner|repo|latest|phrasehook-*-x86_64.AppImage.zsync";
 #                       also writes the .zsync file that AppImageUpdate reads. Unset: none.
 #   SIGN_KEY            a gpg key id to sign the AppImage with. Unset: unsigned.
-#   CARGO_TARGET_DIR    as for cargo.
+#   BLOOD_BIN          Blood executable (defaults to tools/linux-blood).
 set -euo pipefail
 
 APP_ID=io.github.spinualexandru.phrasehook
@@ -35,15 +35,13 @@ case $arch in
         ;;
 esac
 
-# The libraries every Linux system has. Anything else the binary links would have to be
-# bundled; the graphics and Wayland stack is loaded at runtime from the host and must not be.
+# Keep the host loader and C runtime. The Vulkan loader and drivers are loaded at runtime.
 ALLOWED_LIBS='^(libc|libm|libdl|librt|libpthread|libgcc_s|libstdc\+\+|ld-linux-[a-z0-9-]+)\.so'
 
 here=$(cd "$(dirname "$0")/appimage" && pwd)
 root=$(cd "$here/../.." && pwd)
 out=$root/target/dist
-target_dir=${CARGO_TARGET_DIR:-$root/target}
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
+version=$(sed -n 's/^[[:space:]]*version: "\(.*\)"$/\1/p' "$root/package.blood" | head -n 1)
 metainfo=$here/$APP_ID.metainfo.xml
 
 if ! grep -q "<release version=\"$version\"" "$metainfo"; then
@@ -73,36 +71,71 @@ fetch "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_VERS
     "$runtime_sha256" "$runtime"
 chmod +x "$appimagetool"
 
-cargo build --manifest-path "$root/Cargo.toml" --release --locked
-bin=$target_dir/release/phrasehook
-
-unexpected=$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | grep -Ev "$ALLOWED_LIBS" || true)
-if [ -n "$unexpected" ]; then
-    echo "build.sh: the binary links libraries a host may not have:" >&2
-    echo "$unexpected" >&2
+python3 "$root/tools/setup.py"
+mkdir -p "$root/target/blood"
+"${BLOOD_BIN:-$root/tools/linux-blood}" build -o "$root/target/blood/phrasehook"
+bin=$root/target/blood/phrasehook
+libraries=$(ldd "$bin")
+if [[ $libraries == *"not found"* || $libraries != *"libwgpu_native.so => /"* ]]; then
+    echo "Missing desktop renderer or shared library. See the Linux setup in DEVELOPMENT.md." >&2
+    echo "$libraries" >&2
     exit 1
 fi
+
+# Prefer the system desktop stack so Fontconfig and xkbcommon understand the
+# host's font rules and compose tables. Keep the pinned renderer first, and
+# ship fallback libraries for minimal systems without a full desktop.
+bundle_libs() {
+    local dest=$1 library name package copyright directory
+    local system="/usr/lib/$arch-linux-gnu:/usr/lib64:/usr/lib"
+    mkdir -p "$dest/lib/fallback" "$dest/library-licenses"
+    while read -r library; do
+        name=$(basename "$library")
+        if [[ ! $name =~ $ALLOWED_LIBS ]]; then
+            directory=$dest/lib/fallback
+            if [[ $name == libwgpu_native.so ]]; then directory=$dest/lib; fi
+            install -m755 "$library" "$directory/$name"
+            patchelf --set-rpath "$system:\$ORIGIN" "$directory/$name"
+            if command -v dpkg-query >/dev/null; then
+                # ldd reports /lib sonames, while merged-/usr systems can index
+                # only the resolved, versioned filename in /usr/lib.
+                package=$(dpkg-query -S "$library" "$(readlink -f "$library")" 2>/dev/null |
+                    head -n 1 | cut -d: -f1 || true)
+                copyright=/usr/share/doc/$package/copyright
+                if [ -n "$package" ] && [ -f "$copyright" ]; then
+                    cp -L "$copyright" "$dest/library-licenses/$package.txt"
+                fi
+            fi
+        fi
+    done < <(printf '%s\n' "$libraries" | sed -nE 's|^.*=> (/.*) \(0x[0-9a-f]+\)$|\1|p')
+    patchelf --set-rpath "\$ORIGIN/lib:$system:\$ORIGIN/lib/fallback" "$dest/phrasehook"
+    test -s "$dest/lib/libwgpu_native.so"
+}
 glibc=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -n 1)
 echo "build.sh: the binary needs ${glibc/_/ } or newer"
 
-# The tarball, named by Rust target triple as cargo-binstall and similar installers expect.
+# Keep the platform triple in release archive names for existing installers.
 tarball=phrasehook-$version-$arch-unknown-linux-gnu
 rm -rf "${out:?}/$tarball" "$out/$tarball.tar.gz"
 install -Dm755 "$bin" "$out/$tarball/phrasehook"
+bundle_libs "$out/$tarball"
 strip "$out/$tarball/phrasehook"
-install -Dm644 -t "$out/$tarball" "$root/README.md" "$root/LICENSE-MIT" "$root/LICENSE-APACHE"
+install -Dm644 -t "$out/$tarball" "$root/README.md" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/THIRD_PARTY.md"
+cp -r "$root/third-party" "$out/$tarball/"
 tar -C "$out" --owner=0 --group=0 --numeric-owner -czf "$out/$tarball.tar.gz" "$tarball"
 rm -rf "${out:?}/$tarball"
 
 appdir=$out/AppDir
 rm -rf "$appdir"
 install -Dm755 "$bin" "$appdir/usr/bin/phrasehook"
+bundle_libs "$appdir/usr/bin"
 strip "$appdir/usr/bin/phrasehook"
 install -Dm755 "$here/AppRun" "$appdir/AppRun"
 install -Dm644 "$here/$APP_ID.desktop" "$appdir/usr/share/applications/$APP_ID.desktop"
 # appimagetool reads (and validates) AppStream metadata only under the older `.appdata.xml` name.
 install -Dm644 "$metainfo" "$appdir/usr/share/metainfo/$APP_ID.appdata.xml"
-install -Dm644 -t "$appdir/usr/share/licenses/phrasehook" "$root/LICENSE-MIT" "$root/LICENSE-APACHE"
+install -Dm644 -t "$appdir/usr/share/licenses/phrasehook" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root/THIRD_PARTY.md"
+cp -r "$root/third-party" "$appdir/usr/share/licenses/phrasehook/"
 for size in 16 32 48 64 128 256 512; do
     install -Dm644 "$root/assets/brand/icons/dark/phrasehook-$size.png" \
         "$appdir/usr/share/icons/hicolor/${size}x$size/apps/$APP_ID.png"

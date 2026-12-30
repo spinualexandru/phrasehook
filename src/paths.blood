@@ -1,0 +1,108 @@
+namespace phrasehook
+
+/// A bare leaf has an empty parent. Directory creation needs "." in that case.
+pub fn parent_dir(path: str) -> str {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if parent.is_empty() { "." } else { parent }
+}
+
+/// Both Windows entry points must work without the installation directory on PATH.
+priv fn windows_sibling(exe: str, name: str) -> str fails { Error } {
+    if !std.path.is_fully_qualified_win(exe) {
+        fail Error { message: "Expected an absolute path to the executable: $exe" }
+    }
+    let dir = std.path.parent_in(.Windows, exe) catch { _ => fail Error { message: "Invalid executable path: $exe" } }
+    std.path.join_in(.Windows, dir, name)
+}
+
+pub fn expand_user(path: str) -> str needs { std.sys.Env } {
+    let home = std.sys.home_dir() ?? "."
+    if path == "~" { home }
+    else if path.starts_with("~/") || path.starts_with("~\\") { std.path.join_in(std.path.host_flavor(), home, path[2..path.len()].clone()) }
+    else { path.clone() }
+}
+
+priv fn app_directory(xdg: str, win: str, fallback: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var_non_empty(xdg) ?? (
+        if std.os.target() is .Windows { std.sys.Env.var_non_empty(win) ?? expand_user(fallback) }
+        else { expand_user(fallback) })
+    std.path.join_in(std.path.host_flavor(), base, "phrasehook")
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    app_directory("XDG_CONFIG_HOME", "APPDATA", "~/.config")
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    app_directory("XDG_DATA_HOME", "LOCALAPPDATA", "~/.local/share")
+}
+
+pub fn models_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("PHRASEHOOK_MODELS") ?? std.path.join_in(std.path.host_flavor(), data_dir(), "models")
+}
+
+pub fn runtime_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return std.path.join_in(.Windows, data_dir(), "runtime") }
+    if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(base) { return std.path.join(base, "phrasehook") }
+    "/tmp/phrasehook-${std.os.current_euid() ?? 0}"
+}
+
+pub fn config_path(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if !explicit.is_empty() { return expand_user(explicit) }
+    if std.sys.Env.var_non_empty("PHRASEHOOK_CONFIG") is .Some(path) { return expand_user(path) }
+    for leaf in ["config.toml", "config.json"] {
+        let path = std.path.join_in(std.path.host_flavor(), config_dir(), leaf)
+        if std.sys.Fs.exists(path)? { return path }
+    }
+    std.path.join_in(std.path.host_flavor(), config_dir(), "config.toml")
+}
+
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { fail Error { message: "Configuration not found: $path. Run 'phrasehook init'." } }
+    let text = std.sys.Fs.read_text(path)?
+    let lower = std.text.lower(path)
+    parse_config(text, lower.ends_with(".json") || (!lower.ends_with(".toml") && text.trim().starts_with("{")))?
+}
+
+pub fn private_runtime_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = runtime_dir()
+    if std.os.target() is .Windows { std.sys.Fs.make_dir_all(dir)? }
+    else {
+        let created = try std.sys.Fs.create_dir_mode(dir, 0o700)
+        if created is .Err(error) {
+            if error.kind != .Exists { fail error }
+        }
+        let stat = std.sys.Fs.stat(dir)?
+        if stat.kind != .Dir || (stat.mode & 0o077) != 0 {
+            fail Error { message: "Runtime directory must be a private directory (mode 0700): $dir" }
+        }
+    }
+    dir
+}
+
+pub fn argv_command(args: Vec<str>) -> std.sys.Command fails { Error } {
+    if args.is_empty() { fail Error { message: "Empty command" } }
+    let cmd = std.sys.command(args[0])
+    cmd.args = args.slice(1, args.len())
+    cmd
+}
+
+pub fn run_command(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = argv_command(args)?
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status != .Code(0) { fail Error { message: "${cmd.program} failed: ${result.stderr.trim()}" } }
+    result
+}
+
+/// Let the launched process and its descendants outlive this handle. If the
+/// Windows job cannot be detached, the returned handle still needs disposal.
+priv fn detach_child(move process: std.sys.IoChild) needs { std.sys.Process } fails { std.sys.IoError } {
+    match move process.detach() {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child, error } = move e
+            child.abort()
+            fail error
+        },
+    }
+}

@@ -1,0 +1,110 @@
+namespace phrasehook
+
+priv fn service_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let info = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    info is .Ok(stat) && stat.kind == .File
+}
+
+priv fn running_executable(exe: str, mount: str, image: str) -> Option<str> needs { std.sys.Fs } {
+    // APPDIR and APPIMAGE can come from the user's editor or terminal.
+    // Only the executable inside this mount needs a persistent replacement.
+    if !mount.is_empty() && !image.is_empty() && exe.starts_with("${std.path.normalize(mount)}/") {
+        if service_file_exists(image) { return .Some(image.clone()) }
+        return .None
+    }
+    if service_file_exists(exe) { return .Some(exe.clone()) }
+    if exe.ends_with(" (deleted)") {
+        let current = exe[0..exe.len() - 10].clone()
+        if service_file_exists(current) { return .Some(current) }
+    }
+    .None
+}
+
+pub fn daemon_executable() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let exe = std.sys.Process.self_path() ?? ""
+    let mount = std.sys.Env.var_non_empty("APPDIR") ?? ""
+    let image = std.sys.Env.var_non_empty("APPIMAGE") ?? ""
+    if running_executable(exe, mount, image) is .Some(path) { return path }
+    let fallback = std.sys.which("phrasehook", .BinaryOnly)
+        ?? fail Error { message: "Cannot find the installed phrasehook executable" }
+    std.sys.Fs.resolve(fallback)?
+}
+
+pub fn service_path() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? expand_user("~/.config")
+    std.path.join(root, "systemd/user/phrasehook.service")
+}
+
+priv fn systemd_quote(text: str) -> str {
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("%", "%%").replace("$$", "$$$$")}\""
+}
+
+pub fn service_unit(exe: str, config: str, path: str) -> str {
+    let command = "${systemd_quote(exe)} run --config ${systemd_quote(config)}"
+    "[Unit]\nDescription=Phrasehook local wake word engine\nAfter=pipewire.service pipewire-pulse.service pulseaudio.service graphical-session.target\n\n[Service]\nType=simple\nExecStart=$command\nExecReload=/bin/kill -HUP $$MAINPID\nRestart=on-failure\nRestartSec=3\nRestartPreventExitStatus=3\nEnvironment=${systemd_quote("PATH=$path")}\n\n[Install]\nWantedBy=default.target\n"
+}
+
+/// Check the same file and models the service will open, before replacing
+/// an existing unit, changing the Run key or stopping an active instance.
+priv fn prepare_service(config: str, start: bool) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client }
+    fails { Error, std.sys.IoError, std.Malformed, onnxrt.Error } {
+    let path = std.sys.Fs.resolve(config)?
+    if !service_file_exists(path) { fail Error { message: "Configuration not found: $path. Run 'phrasehook init'." } }
+    let cfg = load_config(path)?
+    if start || cfg.audio.backend != "auto" { capture_backend(cfg.audio.backend)? }
+    let _ = open_engine(cfg, true)?
+    path
+}
+
+pub fn service_logs(lines: u64, follow: bool) -> u8
+    needs { std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let cmd = if std.os.target() is .Windows {
+        let path = "'${windows_log_path().replace("'", "''")}'"
+        powershell_command("Get-Content -ErrorAction Stop -LiteralPath $path -Tail $lines ${if follow { "-Wait" } else { "" }}")
+    } else {
+        let journal = argv_command(["journalctl", "--user", "-u", "phrasehook.service", "--no-pager", "-n", "$lines"])?
+        if follow { journal.args.push("-f") }
+        journal
+    }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    match std.sys.Process.run_status(cmd)?.status {
+        .Code(code) => code,
+        _ => 1,
+    }
+}
+
+priv fn service_manage(verb: str, config: str, enable: bool, start: bool) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+        http.Client, WinApi, WinCalls, std.Unsafe } fails { Error, std.sys.IoError, std.Malformed, onnxrt.Error } {
+    let prepared = if verb == "install" { prepare_service(config, start)? } else { "" }
+    if std.os.target() is .Windows { return windows_service(verb, prepared, enable, start)? }
+    let path = service_path()
+    if verb == "install" {
+        let exe = daemon_executable()?
+        std.sys.Fs.make_dir_all(parent_dir(path))?
+        std.sys.write_text(path, service_unit(exe, prepared,
+            std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"))?
+        run_command(["systemctl", "--user", "daemon-reload"])?
+        if enable { run_command(["systemctl", "--user", "enable", "phrasehook.service"])? }
+        // "start" leaves an old instance running its previous command line.
+        if start { run_command(["systemctl", "--user", "restart", "phrasehook.service"])? }
+        return "Installed $path"
+    }
+    if verb == "uninstall" {
+        let cmd = argv_command(["systemctl", "--user", "disable", "--now", "phrasehook.service"])?
+        std.sys.Process.run_status(cmd)?
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        run_command(["systemctl", "--user", "daemon-reload"])?
+        return "Removed $path"
+    }
+    let allowed: Vec<str> = ["start", "stop", "restart", "status", "enable", "disable"]
+    if !allowed.contains(verb) { fail Error { message: "Unknown service command: $verb" } }
+    let cmd = argv_command(["systemctl", "--user", verb.clone(), "phrasehook.service"])?
+    if verb == "status" { cmd.args.push("--no-pager") }
+    if verb == "enable" || verb == "disable" { cmd.args.push("--now") }
+    let result = std.sys.Process.run_status(cmd)?
+    if verb != "status" && result.status != .Code(0) { fail Error { message: result.stderr } }
+    "${result.stdout}${result.stderr}"
+}

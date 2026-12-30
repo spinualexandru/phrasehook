@@ -1,0 +1,38 @@
+namespace phrasehook
+
+test "NFKC compatibility composition and combining order" {
+    assert(nfkc("Ｈｅｙ ① ﬃ ²") == "Hey 1 ffi 2")
+    assert(nfkc("Å") == "Å")
+    assert(nfkc("각") == "각")
+    assert(nfkc("각") == "각")
+    assert(nfkc("Å") == "Å")
+    assert(normalize_phrase("Ｈｅｙ，Ｎｅｗｔｏｎ！", true, false) == "HEY NEWTON")
+}
+
+test "Unicode 17 normalization conformance corpus" {
+    provide { std.sys.Host } {
+        let .Some(path) = std.sys.Env.var("PHRASEHOOK_NORMALIZATION_TEST") else {
+            std.test.skip("Set PHRASEHOOK_NORMALIZATION_TEST for the Unicode conformance corpus")
+            return
+        }
+        let text = std.sys.Fs.read_text(path)?
+        let count: u64 = 0
+        for line in text.lines() {
+            let clean = line.split("#")[0].trim()
+            if clean.is_empty() || clean.starts_with("@") { continue }
+            let fields = clean.split(";")
+            let forms: Vec<str> = []
+            for i in 0..5 {
+                let form = ""
+                for code in fields[i].split_whitespace() {
+                    let value = std.num.parse_u64_radix(code, 16)?
+                    std.text.push_scalar(mut form, value.to_u32())
+                }
+                forms.push(move form)
+            }
+            for form in forms { assert(nfkc(form) == forms[3]) }
+            count += 1
+        }
+        assert(count > 19000)
+    }
+}

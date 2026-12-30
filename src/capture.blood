@@ -1,0 +1,109 @@
+namespace phrasehook
+
+pub fn capture_backend(preferred: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if std.os.target() is .Windows {
+        if preferred == "auto" || preferred == "wasapi" { return "wasapi" }
+        fail Error { message: "Windows capture requires the wasapi backend" }
+    }
+    let tools: Vec<(str, str)> = [("pipewire", "pw-cat"), ("pulse", "parec"), ("alsa", "arecord")]
+    for (backend, tool) in tools {
+        if preferred != "auto" && preferred != backend { continue }
+        if std.sys.which(tool, .BinaryOnly).is_some() {
+            if preferred == "auto" && backend == "pipewire" {
+                let runtime = std.sys.Env.var_non_empty("PIPEWIRE_RUNTIME_DIR") ?? (std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "")
+                if runtime.is_empty() || !(std.sys.Fs.exists(std.path.join(runtime, "pipewire-0")) ?? false) { continue }
+            }
+            return backend.clone()
+        }
+    }
+    fail Error { message: "No $preferred capture backend found. Install pw-cat, parec, or arecord." }
+}
+
+pub fn capture_command(cfg: AudioConfig, backend: str) -> std.sys.Command fails { Error } {
+    let rate = "${cfg.sample_rate}"
+    let args: Vec<str> = match backend {
+        "pipewire" => ["pw-cat", "--record", "--raw", "--rate", rate, "--channels", "1",
+            "--format", "f32", "--latency", "${cfg.chunk_ms}ms", "--media-category", "Capture",
+            "--media-role", "Communication", "-P", "application.name=phrasehook"],
+        "pulse" => ["parec", "--raw", "--rate=$rate", "--channels=1", "--format=float32le",
+            "--latency-msec=${cfg.chunk_ms}", "--client-name=phrasehook", "--stream-name=wakeword"],
+        "alsa" => ["arecord", "-q", "-t", "raw", "-f", "FLOAT_LE", "-r", rate, "-c", "1"],
+        _ => fail Error { message: "Unsupported subprocess capture backend: $backend" },
+    }
+    if !cfg.device.is_empty() && cfg.device != "default" {
+        if backend == "pulse" { args.push("--device=${cfg.device}") }
+        else {
+            args.push(if backend == "pipewire" { "--target" } else { "-D" })
+            args.push(cfg.device.clone())
+        }
+    }
+    if backend != "pulse" { args.push("-") }
+    argv_command(args)?
+}
+
+/// A capture process is always killed and reaped when the stream is closed.
+pub struct Capture {
+    priv children: Vec<std.sys.IoChild>
+    priv wasapi: Vec<Wasapi> = []
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub backend: str
+    pub config: AudioConfig
+}
+
+pub fn Capture.open(cfg: AudioConfig) -> Capture
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinApi, WinCalls, std.Unsafe } fails { Error, std.sys.IoError } {
+    let backend = capture_backend(cfg.backend)?
+    if std.os.target() is .Windows {
+        return Capture { children: Vec.new_linear<std.sys.IoChild>(), wasapi: [Wasapi.open(cfg)?],
+            backend, config: cfg.clone() }
+    }
+    let cmd = capture_command(cfg, backend)?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    })?
+    let children = Vec.new_linear<std.sys.IoChild>()
+    children.push_linear(move child)
+    Capture { children, backend, config: cfg.clone() }
+}
+
+pub fn Capture.close(move c: Capture) needs { std.sys.Process, WinApi, WinCalls, std.Unsafe } {
+    let Capture { children, wasapi, bytes: _, backend: _, config: _ } = move c
+    if std.os.target() is .Windows { for stream in wasapi { Wasapi.close(stream.clone()) } }
+    children.drain_with { move child => child.abort() }
+}
+
+/// None denotes end of stream; an empty chunk denotes a short read or the polling deadline.
+pub fn Capture.read(mut c: Capture, timeout_ns: u64) -> Option<Vec<f32>>
+    needs { WinApi, WinCalls, std.Unsafe, std.sys.Clock } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        return .Some(c.wasapi[0].read(timeout_ns) catch {
+            _ => fail std.sys.IoError { kind: .Invalid, path: "WASAPI microphone disconnected" }
+        })
+    }
+    let n = c.children[0].read_stdout_within(mut c.bytes, timeout_ns) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .Some([]),
+        e => fail e,
+    }
+    if n == 0 { return .None }
+    let samples: Vec<f32> = []
+    let data = c.bytes.view_of()
+    let complete = data.len() / 4 * 4
+    for i in 0..complete / 4 {
+        let at = i * 4
+        let bits = std.bytes.load_u32_le(data, at)
+        let sample = std.f32.from_bits(bits)
+        samples.push(if sample.is_finite() { sample } else { 0.0 })
+    }
+    let remainder = data[complete..data.len()].to_vec()
+    c.bytes.clear()
+    c.bytes.push_bytes(remainder)
+    .Some(move samples)
+}
+
+pub fn list_devices() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, WinApi, WinCalls, std.Unsafe } fails { Error, std.sys.IoError } {
+    if std.os.target() is .Windows { return windows_devices()? }
+    if std.sys.which("pactl", .BinaryOnly).is_some() { return run_command(["pactl", "list", "short", "sources"])?.stdout }
+    if std.sys.which("wpctl", .BinaryOnly).is_some() { return run_command(["wpctl", "status"])?.stdout }
+    if std.sys.which("arecord", .BinaryOnly).is_some() { return run_command(["arecord", "-L"])?.stdout }
+    fail Error { message: "No device-listing tool available (pactl, wpctl, or arecord)" }
+}

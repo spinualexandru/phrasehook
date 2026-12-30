@@ -1,0 +1,152 @@
+namespace phrasehook
+
+test "editor changes one rule without reformatting neighboring actions or comments" {
+    provide { std.sys.MemFs } {
+        let text = "# header\r\n[[phrases]]\r\nphrase = 'First' # keep first\r\nactions = ['echo first'] # shorthand\r\n\r\n[[phrases]]\r\nphrase = 'Second' # keep second\r\n[[phrases.actions]]\r\ntype = 'notify'\r\nbody = 'hello' # keep action\r\n"
+        std.sys.write_text("/config.toml", text)?
+        let state = GuiState.load("/config.toml", "phrasehook", "/models")?
+        state.rules[1].phrase = "Changed"
+        let result = state.document()?
+        assert(result == text.replace("'Second'", "\"Changed\""))
+        state.save()?
+        assert(state.document()? == result)
+    }
+}
+
+test "editor removal addition and repeated save retain surviving rule comments" {
+    provide { std.sys.MemFs } {
+        let text = "[[phrases]]\nphrase = 'First' # first\n[[phrases]]\nphrase = 'Second' # second\n"
+        std.sys.write_text("/config.toml", text)?
+        let state = GuiState.load("/config.toml", "phrasehook", "/models")?
+        state.rules = [state.rules[1].clone(), GuiRule.from(Rule { phrase: .Some("Third") })]
+        state.save()?
+        assert(state.original.contains("phrase = 'Second' # second"))
+        assert(state.config.phrases.len() == 2)
+        state.rules[0].phrase = "Updated"
+        state.save()?
+        assert(state.config.phrases[0].phrase == .Some("Updated"))
+        assert(state.original.contains("# second"))
+    }
+}
+
+test "editor refuses conflicting writes and invalid changes" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/config.json", "{}")?
+        let state = GuiState.load("/config.json", "phrasehook", "/models")?
+        std.sys.write_text("/config.json", "{ \"vars\": {} }")?
+        let saved: Option<()> = try state.save()
+        assert(saved.is_none())
+        assert(std.sys.Fs.read_text("/config.json")? == "{ \"vars\": {} }")
+        state.settings.insert("engine.keywords_threshold", "2")
+        assert((try state.document()).is_err())
+    }
+}
+
+test "editor deletes JSON optionals and preserves inline array comments on append" {
+    let text = edit_config(r#"{"feedback":{"sound":"chime"}}"#, true,
+        [EditValue { path: "feedback.sound", remove: true }])?
+    assert(!text.contains("sound"))
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/config.toml", "phrases = [\n{phrase = 'First'} # retained\n]\n")?
+        let state = GuiState.load("/config.toml", "phrasehook", "/models")?
+        state.rules.push(GuiRule.from(Rule { phrase: .Some("Second") }))
+        let result = state.document()?
+        assert(result.contains("{phrase = 'First'}, # retained"))
+        assert(parse_config(result, false)?.phrases.len() == 2)
+    }
+}
+
+test "adding and deleting actions preserve other actions and neighboring rules" {
+    provide { std.sys.MemFs } {
+        let text = "[[phrases]]\nphrase = 'First'\n[[phrases.actions]]\ntype = 'notify'\nbody = 'one' # keep this action\n[[phrases]]\nphrase = 'Second' # keep this rule\n"
+        std.sys.write_text("/config.toml", text)?
+        let state = GuiState.load("/config.toml", "phrasehook", "/models")?
+        state.rules[0].actions = r#"[{"type":"notify","body":"one"},{"type":"sound","sound":"ding"}]"#
+        state.save()?
+        assert(state.original.contains("body = 'one' # keep this action"))
+        assert(state.original.contains("phrase = 'Second' # keep this rule"))
+        assert(state.config.phrases[0].action_list()?.len() == 2)
+        assert(state.config.phrases[1].action_list()?.is_empty())
+        state.rules[0].actions = r#"[{"type":"notify","body":"one"}]"#
+        state.save()?
+        assert(state.original.contains("body = 'one' # keep this action"))
+        assert(state.config.phrases[0].action_list()?.len() == 1)
+    }
+}
+
+test "editing shorthand names preserves untouched names and their comments" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/config.toml", "[agent]\nnames = [\n'Computer', # keep shorthand\n'Newton', # changed name\n]\n")?
+        let state = GuiState.load("/config.toml", "phrasehook", "/models")?
+        state.names[1].name = "Atlas"
+        state.names[1].may_sound_like = ["At las"]
+        state.save()?
+        assert(state.config.names()?[1].name == "Atlas")
+        assert(state.config.names()?[1].may_sound_like == ["At las"])
+        assert(state.original.contains("'Computer', # keep shorthand"))
+        assert(state.original.contains("# changed name"))
+        state.save()?
+        assert(state.config.names()?[0].name == "Computer")
+    }
+}
+
+test "JSON editor creates absent default names and action arrays" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/config.json", r#"{"phrases":[{"phrase":"Hi"}]}"#)?
+        let state = GuiState.load("/config.json", "phrasehook", "/models")?
+        state.names[0].name = "Atlas"
+        state.rules[0].actions = r#"[{"type":"notify","body":"Hi"}]"#
+        state.save()?
+        assert(state.config.names()?[0].name == "Atlas")
+        assert(state.config.phrases[0].action_list()?.len() == 1)
+        state.rules[0].actions = r#"[{"type":"notify","body":"Hi"},{"type":"sound","sound":"ding"}]"#
+        state.save()?
+        assert(state.config.phrases[0].action_list()?.len() == 2)
+    }
+}
+
+test "JSON edits preserve explicit nulls in variables, webhook objects and arrays" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/config.json", r#"{"vars":{"gone":"x"},"phrases":[{"phrase":"Hi","actions":[{"url":"https://example.com","payload":{"kept":1,"gone":"drop","a":[1,2]}}]}]}"#)?
+        let state = GuiState.load("/config.json", "phrasehook", "/models")?
+        state.variables = r#"{"new":null}"#
+        state.rules[0].actions = r#"[{"url":"https://example.com","payload":{"kept":null,"new":null,"a":[null,2]}}]"#
+        state.save()?
+        let payload = state.config.phrases[0].action_list()?[0].payload
+        assert(payload.get_view("kept") is .Some(.Null))
+        assert(payload.get_view("new") is .Some(.Null))
+        assert(payload.get_view("gone").is_none())
+        assert(payload.get_view("a") == .Some(std.json.Value.parse("[null,2]")?))
+        assert(state.config.vars.lookup("new") is .Some(.Null))
+        assert(state.config.vars.lookup("gone").is_none())
+        assert(state.document()? == state.original)
+    }
+}
+
+test "removing the final agent table keeps an explicit empty names list" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/config.toml", "[[agent.names]]\nname = 'Atlas'\n")?
+        let state = GuiState.load("/config.toml", "phrasehook", "/models")?
+        state.names.clear()
+        state.save()?
+        assert(state.config.names()?.is_empty())
+    }
+}
+
+@target(os: "linux")
+test "saving a private configuration through a relative symlink preserves the link and file mode" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("phrasehook-editor-")?
+        defer { temp.close()? }
+        let target = temp.join("private.json")?
+        let link = temp.join("config.json")?
+        std.sys.write_text(target, "{}")?
+        std.sys.Fs.symlink("private.json", link)?
+        let state = GuiState.load(link, "phrasehook", "/models")?
+        state.settings.insert("engine.cooldown", "4.5")
+        state.save()?
+        assert(std.sys.Fs.read_link(link)? == "private.json")
+        assert((std.sys.Fs.stat(target)?.mode & 0o777) == 0o600)
+        assert(parse_config(std.sys.Fs.read_text(target)?, true)?.engine.cooldown == 4.5)
+    }
+}

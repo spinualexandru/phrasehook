@@ -1,0 +1,17 @@
+#!/bin/sh
+# Use system headers when available (including the release container). Blood 0.0.28
+# only permits external UI packages to include headers from system search paths.
+set -eu
+if [ -n "${BLOOD_CC:-}" ] || [ -f /usr/include/webgpu/wgpu.h ] || [ -f /usr/local/include/webgpu/wgpu.h ]; then
+    exec blood "$@"
+fi
+root=$(cd "$(dirname "$0")/.." && pwd)
+if ! command -v bwrap >/dev/null; then
+    echo "Install bubblewrap for a local renderer, or install wgpu-native v29 system-wide (see DEVELOPMENT.md)." >&2
+    exit 1
+fi
+"$root/packaging/setup-wgpu.sh"
+# Make the pinned headers visible only while Blood is running. Leave the host untouched.
+exec bwrap --bind / / --dev-bind /dev /dev --proc /proc \
+    --ro-bind "$root/target/wgpu-native/include" /usr/local/include \
+    --setenv BLOOD_CC "$root/tools/phrasehook-clang" -- blood "$@"

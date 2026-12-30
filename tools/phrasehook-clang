@@ -1,0 +1,5 @@
+#!/bin/sh
+# Include both library flags on Blood's linker probes and the actual link.
+set -eu
+lib=$(cd "$(dirname "$0")/.." && pwd)/target/wgpu-native/lib
+exec clang -DUI_LINUX_HAS_WGPU=1 -L"$lib" -Wl,-rpath,"$lib" "$@"

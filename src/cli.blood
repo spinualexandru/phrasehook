@@ -1,0 +1,278 @@
+namespace phrasehook
+
+/// Local open-vocabulary wake word engine and desktop settings.
+@derive(cli.Command)
+@cli.Command(name: "phrasehook", version: "0.2.0")
+pub enum CommandLine {
+    /// Create a starter configuration and download the speech models.
+    Init {
+        @cli.Command(short: "c")
+        config: str = "",
+        @cli.Command(short: "f")
+        format: str = "toml",
+        force: bool = false,
+        @cli.Command(negatable: true)
+        download: bool = true,
+    },
+    /// Run the listening daemon.
+    Run {
+        @cli.Command(short: "c")
+        config: str = "",
+        dry_run: bool = false,
+        @cli.Command(negatable: true)
+        hot_reload: bool = true,
+        @cli.Command(short: "v")
+        verbose: bool = false,
+        log_file: str = "",
+    },
+    /// Test a WAV file or microphone; actions are dry-run unless --execute is set.
+    Test {
+        @cli.Command(short: "c")
+        config: str = "",
+        wav: str = "",
+        execute: bool = false,
+        no_vad: bool = false,
+        threshold: Option<f64> = .None,
+        boost: Option<f64> = .None,
+        json: bool = false,
+    },
+    /// Show expanded phrases and acoustic tokens.
+    Phrases { @cli.Command(short: "c") config: str = "" },
+    /// List microphone sources.
+    Devices,
+    /// Check configuration, audio tools, installed models, and daemon health.
+    Doctor {
+        @cli.Command(short: "c") config: str = "",
+        @cli.Command(negatable: true) mic_check: bool = true,
+    },
+    Status,
+    Pause,
+    Resume,
+    Toggle,
+    Reload,
+    Stop,
+    /// Manage installed ONNX models.
+    Model {
+        @cli.Command(positional: true) command: str = "list",
+        @cli.Command(positional: true) name: str = "gigaspeech-en",
+        @cli.Command(negatable: true) vad: bool = true,
+    },
+    /// Manage the background service.
+    Service {
+        @cli.Command(positional: true) command: str,
+        @cli.Command(short: "c") config: str = "",
+        @cli.Command(negatable: true) enable: bool = true,
+        @cli.Command(negatable: true) start: bool = true,
+        @cli.Command(short: "n") lines: u64 = 50,
+        @cli.Command(short: "f") follow: bool = false,
+    },
+    /// Open the native Blood settings window.
+    Gui { @cli.Command(short: "c") config: str = "" },
+}
+
+pub const STARTER_TOML: str = r#"# Phrasehook — changes hot-reload the running daemon.
+[engine]
+model = "gigaspeech-en"
+precision = "int8"
+num_threads = 1
+keywords_score = 1.5
+keywords_threshold = 0.25
+cooldown = 2.0
+
+[vad]
+enabled = true
+threshold = 0.45
+pre_roll_ms = 400
+hangover_ms = 800
+
+[audio]
+backend = "auto"
+device = "default"
+
+[feedback]
+# sound = "chime"
+notify = false
+
+[agent]
+names = [
+  { name = "Computer", may_sound_like = ["Comm pewter"] },
+  { name = "Newton", may_sound_like = ["Newtown", "Newawn"] },
+]
+
+[[phrases]]
+phrase = "Hey, {{name}}"
+  [[phrases.actions]]
+  type = "notify"
+  title = "phrasehook"
+  body = "Heard '{{phrase}}' on {{hostname}} (matched '{{matched}}')"
+  [[phrases.actions]]
+  type = "sound"
+  sound = "chime"
+
+[[phrases]]
+enabled = false
+phrase = "Bye, {{name}}"
+  [[phrases.actions]]
+  type = "notify"
+  body = "Goodbye, {{name}}"
+"#
+
+pub fn initialize_config(explicit: str, format: str, force: bool) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if format != "toml" && format != "json" { fail Error { message: "Format must be toml or json" } }
+    let path = if explicit.is_empty() { std.path.join_in(std.path.host_flavor(), config_dir(), "config.$format") }
+        else { expand_user(explicit) }
+    if std.sys.Fs.exists(path)? && !force { fail Error { message: "Configuration already exists: $path (use --force to replace it)" } }
+    std.sys.Fs.make_dir_all(parent_dir(path))?
+    let text = if format == "toml" { STARTER_TOML.clone() } else {
+        let cfg = parse_config(STARTER_TOML, false)?
+        std.json.format_pretty(std.json.encode(cfg)) catch { _ => fail Error { message: "Could not format starter config" } }
+    }
+    std.sys.write_text(path, text)?
+    path
+}
+
+@derive(std.Json)
+pub struct EventOutput {
+    pub phrase: str
+    pub matched: str
+    pub trigger_id: str
+    pub name: str
+    pub audio_time: f64
+    pub timestamp: f64
+    pub suppressed: bool
+    pub tokens: Vec<str>
+}
+
+pub fn event_output(event: Detection) -> EventOutput {
+    EventOutput { phrase: event.trigger.phrase.clone(), matched: event.variant.spoken.clone(),
+        trigger_id: event.trigger.id.clone(), name: event.trigger.name.clone(),
+        audio_time: event.audio_time, timestamp: event.detected_at,
+        suppressed: event.suppressed, tokens: event.tokens.clone() }
+}
+
+priv fn test_wav(cfg: Config, path: str, execute: bool, json: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, http.Client }
+    fails { Error, std.sys.IoError, std.Malformed, audio.Error, onnxrt.Error } {
+    let wav = audio.decode_wav_mono(std.sys.Fs.read(expand_user(path))?)?
+    let engine = open_engine(cfg, true)?.with_input_rate(wav.sample_rate)
+    for warning in engine.warnings { std.sys.Stdio.eprintln(warning) }
+    let children = Vec.new_linear<ActionChild>()
+    defer { finish_children(move children) }
+    let chunk = std.num.max(1, wav.sample_rate.to_u64() * cfg.audio.chunk_ms.to_u64() / 1000)
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + chunk, wav.samples.len())
+        let events = if at == wav.samples.len() { engine.flush()? }
+            else { engine.accept(wav.samples.view_of()[at..end])? }
+        for event in events {
+            std.sys.Stdio.write_out(if json { "${std.json.encode(event_output(event))}\n" }
+                else { "${if event.suppressed { "[cooldown] " } else { "" }}${event.audio_time}s  ${event.trigger.phrase}  (${event.variant.spoken})\n" })?
+            if !event.suppressed { execute_job(action_job(event, cfg.feedback, !execute), mut children) }
+        }
+        reap_children(mut children)
+        if at == wav.samples.len() { break }
+        at = end
+    }
+}
+
+pub fn run_cli(request: CommandLine) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks,
+        std.sys.Net, std.sys.Unix, std.sys.Signals, std.os.Libc, http.Client, ui.WindowHost, WinApi, WinCalls, std.Unsafe }
+    fails { Error, AlreadyRunning, std.sys.IoError, std.Malformed, audio.Error, onnxrt.Error } {
+    match request {
+        .Init { config, format, force, download } => {
+            let path = initialize_config(config, format, force)?
+            std.sys.Stdio.write_out("Created $path\n")?
+            if download {
+                ensure_model("gigaspeech-en", "int8", models_dir(), true)?
+                ensure_vad(models_dir(), true)?
+            }
+        },
+        .Run { config, dry_run, hot_reload, verbose, log_file } => {
+            let log = expand_user(log_file)
+            if !log.is_empty() { std.sys.Fs.make_dir_all(parent_dir(log))? }
+            let path = config_path(config)?
+            run_daemon(RunOptions { config: path, dry_run, hot_reload, verbose, log_file: log }, .None)?
+        },
+        .Test { config, wav, execute, no_vad, threshold, boost, json } => {
+            let path = config_path(config)?
+            let cfg = load_config(path)?
+            if no_vad { cfg.vad.enabled = false }
+            if threshold is .Some(value) { cfg.engine.keywords_threshold = value }
+            if boost is .Some(value) { cfg.engine.keywords_score = value }
+            cfg.validate()?
+            if wav.is_empty() {
+                run_daemon(RunOptions { config: path, dry_run: !execute, hot_reload: false, control: false, json }, .Some(move cfg))?
+            }
+            else { test_wav(cfg, wav, execute, json)? }
+        },
+        .Phrases { config } => {
+            let cfg = load_config(config_path(config)?)?
+            let files = ensure_model(cfg.engine.model, cfg.engine.precision, models_dir(), true)?
+            let tokenizer = files.load_tokenizer()?
+            let phrases = cfg.expand()?
+            let (keywords, warnings) = tokenizer.compile(phrases)
+            for warning in warnings { std.sys.Stdio.eprintln(warning) }
+            for kw in keywords {
+                let variant = phrases.variants[kw.variant]
+                let trigger = phrases.triggers[variant.trigger]
+                std.sys.Stdio.write_out("${trigger.phrase}\n  ${variant.spoken}  tokens=${kw.ids}  boost=${variant.boost}  threshold=${variant.threshold}\n")?
+            }
+        },
+        .Devices => std.sys.Stdio.write_out(list_devices()?)?,
+        .Doctor { config, mic_check } => {
+            let path = config_path(config)?
+            let cfg = load_config(path)?
+            std.sys.Stdio.write_out("Config: $path (valid)\nInference: Blood / onnxrt-blood CPU\n")?
+            let backend = capture_backend(cfg.audio.backend)?
+            std.sys.Stdio.write_out("Capture: $backend (${cfg.audio.device})\n")?
+            let files = ensure_model(cfg.engine.model, cfg.engine.precision, models_dir(), false)?
+            std.sys.Stdio.write_out("Models: ${files.directory}\n")?
+            if cfg.vad.enabled { std.sys.Stdio.write_out("VAD: ${ensure_vad(models_dir(), false)?}\n")? }
+            let status = send_control("status") ?? Status { ok: false }
+            std.sys.Stdio.write_out("Daemon running: ${status.ok}\n")?
+            if mic_check {
+                let stream = Capture.open(cfg.audio)?
+                defer { stream.close() }
+                let deadline = std.sys.Clock.now() + 3000000000
+                let received: u64 = 0
+                while std.sys.Clock.now() < deadline {
+                    if stream.read(100000000)? is .Some(samples) { received += samples.len() }
+                    else { break }
+                    if received >= cfg.audio.sample_rate.to_u64() { break }
+                }
+                if received == 0 { fail Error { message: "Microphone produced no audio" } }
+                std.sys.Stdio.write_out("Microphone: $received samples captured\n")?
+            }
+        },
+        .Model { command, name, vad } => {
+            if command == "list" {
+                let installed = installed_models(models_dir())
+                for spec in model_registry() {
+                    std.sys.Stdio.write_out("${spec.name}: ${spec.description}${if installed.contains(spec.name) { " [installed]" } else { "" }}\n")?
+                }
+                std.sys.Stdio.write_out("silero-vad: Silero VAD v4 speech gate${if installed.contains("silero-vad") { " [installed]" } else { "" }}\n")?
+            } else if command == "download" {
+                let files = ensure_model(name, "int8", models_dir(), true)?
+                if vad { ensure_vad(models_dir(), true)? }
+                std.sys.Stdio.write_out("Installed ${files.directory}\n")?
+            } else { fail Error { message: "Model command must be list or download" } }
+        },
+        .Service { command, config, enable, start, lines, follow } => {
+            if command == "logs" { return service_logs(lines, follow)? }
+            std.sys.Stdio.write_out("${service_manage(command, config_path(config)?, enable, start)?}\n")?
+        },
+        .Gui { config } => return run_gui(config_path(config)?)?,
+        _ => {
+            let verb = match request {
+                .Status => "status", .Pause => "pause", .Resume => "resume", .Toggle => "toggle",
+                .Reload => "reload", .Stop => "stop", _ => "",
+            }
+            let response = send_control(verb)?
+            std.sys.Stdio.write_out("${std.json.encode(response)}\n")?
+            if !response.ok { return 1 }
+        },
+    }
+    0
+}

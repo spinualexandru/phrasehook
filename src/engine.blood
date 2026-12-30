@@ -1,0 +1,242 @@
+namespace phrasehook
+
+/// Silero v4's recurrent state and hysteresis, as used by the bundled 16 kHz export.
+pub struct VoiceGate {
+    priv session: onnxrt.InferenceSession
+    priv h: onnxrt.Tensor
+    priv c: onnxrt.Tensor
+    priv config: VadConfig
+    priv position: u64 = 0
+    priv start: u64 = 0
+    priv end: u64 = 0
+    priv speaking: bool = false
+}
+
+pub fn VoiceGate.open(path: str, config: VadConfig) -> VoiceGate
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, onnxrt.Error } {
+    let session = load_session(path, config.num_threads)?
+    if session.inputs().len() != 3 || session.outputs().len() != 3 ||
+        session.inputs()[0].name != "x" || session.inputs()[1].name != "h" || session.inputs()[2].name != "c" {
+        fail Error { message: "Expected the bundled Silero v4 model (x, h, c inputs)" }
+    }
+    VoiceGate {
+        session, config,
+        h: onnxrt.Tensor.from_floats(.Float, [2, 1, 64], Vec.filled(128, 0.0))?,
+        c: onnxrt.Tensor.from_floats(.Float, [2, 1, 64], Vec.filled(128, 0.0))?,
+    }
+}
+
+pub fn VoiceGate.reset(mut v: VoiceGate) fails { onnxrt.Error } {
+    v.h = onnxrt.Tensor.from_floats(.Float, [2, 1, 64], Vec.filled(128, 0.0))?
+    v.c = onnxrt.Tensor.from_floats(.Float, [2, 1, 64], Vec.filled(128, 0.0))?
+    v.position = 0
+    v.start = 0
+    v.end = 0
+    v.speaking = false
+}
+
+pub fn VoiceGate.accept(mut v: VoiceGate, samples: [f32]) -> bool
+    needs { std.tasks.Tasks } fails { Error, onnxrt.Error } {
+    if samples.len() != 512 { fail Error { message: "Silero needs 512 samples at 16 kHz" } }
+    let feeds: Map<str, onnxrt.Tensor> = Map.new()
+    feeds.insert("x", onnxrt.Tensor.from_f32([1, 512], samples)?)
+    feeds.insert("h", v.h.clone())
+    feeds.insert("c", v.c.clone())
+    let result = infer(v.session, move feeds)?
+    v.h = take_tensor(mut result, "new_h")?
+    v.c = take_tensor(mut result, "new_c")?
+    let probabilities = take_tensor(mut result, "prob")?.to_f32()?
+    if probabilities.len() != 1 || !probabilities[0].is_finite() {
+        fail Error { message: "Invalid Silero speech probability" }
+    }
+    v.classify(probabilities[0].to_f64())
+}
+
+priv fn VoiceGate.classify(mut v: VoiceGate, probability: f64) -> bool {
+    v.position += 512
+    let threshold = v.config.threshold
+    if probability > threshold {
+        v.end = 0
+        if v.start == 0 { v.start = v.position }
+        if !v.speaking && (v.position - v.start).to_f64() >= v.config.min_speech_duration * 16000.0 {
+            v.speaking = true
+        }
+    } else if !v.speaking { v.start = 0 }
+    if v.speaking {
+        if probability > std.num.max(threshold - 0.15, 0.01) { v.end = 0 }
+        else {
+            if v.end == 0 { v.end = v.position }
+            if (v.position - v.end).to_f64() >= v.config.min_silence_duration * 16000.0 {
+                v.speaking = false
+                v.start = 0
+                v.end = 0
+            }
+        }
+    }
+    v.speaking
+}
+
+pub struct Detection {
+    pub trigger: Trigger
+    pub variant: Variant
+    pub audio_time: f64
+    pub detected_at: f64
+    pub tokens: Vec<str>
+    pub suppressed: bool
+}
+
+pub struct Engine {
+    pub config: Config
+    pub files: ModelFiles
+    pub phrases: Phrases
+    pub keywords: Vec<Keyword>
+    pub warnings: Vec<str>
+    priv token_names: Vec<Vec<str>>
+    priv spotter: Vec<Spotter>
+    priv vad: Vec<VoiceGate>
+    priv resampler: audio.MonoResampler
+    priv pending: Vec<f32> = []
+    priv pre_roll: Vec<f32> = []
+    priv active: bool = false
+    priv silence: u64 = 0
+    priv total: u64 = 0
+    priv last_global: f64 = -1.0e15
+    priv last_trigger: Map<str, f64> = Map.new()
+}
+
+pub fn Engine.open(config: Config, files: ModelFiles, vad_path: str) -> Engine
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, onnxrt.Error } {
+    config.validate()?
+    let phrases = config.expand()?
+    let tokenizer = files.load_tokenizer()?
+    let (keywords, warnings) = tokenizer.compile(phrases)
+    let names: Map<i64, str> = Map.new()
+    tokenizer.tokens.for_each { token, id => names.insert(id, token.clone()) }
+    let token_names: Vec<Vec<str>> = []
+    for kw in keywords {
+        let tokens: Vec<str> = []
+        for id in kw.ids { tokens.push(names.lookup(id) ?? "") }
+        token_names.push(move tokens)
+    }
+    let spotter: Vec<Spotter> = if keywords.is_empty() { [] }
+        else { [Spotter.open(files, config.engine, keywords, phrases, tokenizer)?] }
+    let vad: Vec<VoiceGate> = if config.vad.enabled { [VoiceGate.open(vad_path, config.vad)?] } else { [] }
+    Engine { config: config.clone(), files: files.clone(), phrases, keywords, warnings, token_names, spotter, vad,
+        resampler: audio.MonoResampler.new(config.audio.sample_rate, 16000) }
+}
+
+pub fn Engine.audio_time(e: Engine) -> f64 { e.total.to_f64() / 16000.0 }
+
+/// Configure a fresh engine for a recording without changing its microphone settings.
+pub fn Engine.with_input_rate(move e: Engine, rate: u32) -> Engine {
+    if rate != e.resampler.input_rate() { e.resampler = audio.MonoResampler.new(rate, 16000) }
+    move e
+}
+
+pub fn Engine.speech_active(e: Engine) -> bool { e.vad.is_empty() || e.active }
+
+/// Reset stream state while retaining the audio clock and cooldowns across reconnects.
+pub fn Engine.reset(mut e: Engine) fails { Error, onnxrt.Error } {
+    for s in mut e.spotter { s.reset()? }
+    for v in mut e.vad { v.reset()? }
+    e.resampler.reset()
+    e.pending.clear()
+    e.pre_roll.clear()
+    e.active = false
+    e.silence = 0
+}
+
+priv fn Engine.feed(mut e: Engine, samples: [f32], mut events: Vec<Detection>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error, onnxrt.Error } {
+    let hits: Vec<u64> = []
+    for s in mut e.spotter { hits = s.accept(samples, e.keywords, e.phrases)? }
+    for ki in hits {
+        let variant = e.phrases.variants[e.keywords[ki].variant]
+        let trigger = e.phrases.triggers[variant.trigger]
+        let now = e.audio_time()
+        let last = e.last_trigger.lookup(trigger.id) ?? -1.0e15
+        let suppressed = now - last < trigger.cooldown || now - e.last_global < e.config.engine.global_cooldown
+        if !suppressed {
+            e.last_trigger.insert(trigger.id.clone(), now)
+            e.last_global = now
+        }
+        events.push(Detection { trigger: trigger.clone(), variant: variant.clone(), audio_time: now,
+            detected_at: std.sys.Clock.wall().ns.to_f64() / 1.0e9, tokens: e.token_names[ki].clone(), suppressed })
+    }
+}
+
+priv fn Engine.window(mut e: Engine, window: [f32], mut events: Vec<Detection>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error, onnxrt.Error } {
+    e.total += window.len()
+    let speaking = if e.vad.is_empty() { true } else { e.vad[0].accept(window)? }
+    if speaking {
+        e.silence = 0
+        if !e.active {
+            e.active = true
+            let pre = std.mem.take(mut e.pre_roll)
+            if !pre.is_empty() { e.feed(pre, mut events)? }
+        }
+        e.feed(window, mut events)?
+    } else if e.active {
+        e.feed(window, mut events)?
+        e.silence += window.len()
+        if e.silence >= e.config.vad.hangover_ms * 16 {
+            let tail: Vec<f32> = Vec.filled(4000, 0.0)
+            e.feed(tail, mut events)?
+            for s in mut e.spotter { s.reset()? }
+            e.active = false
+            e.silence = 0
+        }
+    } else {
+        let max = e.config.vad.pre_roll_ms * 16
+        if max > 0 {
+            for x in window { e.pre_roll.push(x) }
+            if e.pre_roll.len() > max { e.pre_roll = e.pre_roll.slice(e.pre_roll.len() - max, e.pre_roll.len()) }
+        }
+    }
+}
+
+priv fn Engine.accept_16k(mut e: Engine, samples: [f32], mut events: Vec<Detection>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error, onnxrt.Error } {
+    for x in samples {
+        e.pending.push(x)
+        if e.pending.len() == 512 {
+            let window = std.mem.take(mut e.pending)
+            e.window(window, mut events)?
+        }
+    }
+}
+
+pub fn Engine.accept(mut e: Engine, samples: [f32]) -> Vec<Detection>
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error, onnxrt.Error } {
+    let events: Vec<Detection> = []
+    let output: Vec<f32> = Vec.filled(1024, 0.0)
+    let at: u64 = 0
+    loop {
+        let count = e.resampler.process(samples[at..samples.len()], mut output)
+        at += count.consumed
+        e.accept_16k(output.view_of()[0..count.written], mut events)?
+        if count.written < output.len() { break }
+    }
+    events
+}
+
+pub fn Engine.flush(mut e: Engine) -> Vec<Detection>
+    needs { std.tasks.Tasks, std.sys.Clock } fails { Error, onnxrt.Error } {
+    let events: Vec<Detection> = []
+    let output: Vec<f32> = Vec.filled(1024, 0.0)
+    loop {
+        let n = e.resampler.flush(mut output)
+        if n == 0 { break }
+        e.accept_16k(output.view_of()[0..n], mut events)?
+    }
+    let pending = std.mem.take(mut e.pending)
+    e.total += pending.len()
+    if e.vad.is_empty() || e.active {
+        e.feed(pending, mut events)?
+        let tail: Vec<f32> = Vec.filled(11000, 0.0)
+        e.feed(tail, mut events)?
+    }
+    e.reset()?
+    events
+}

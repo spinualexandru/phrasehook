@@ -1,0 +1,90 @@
+namespace phrasehook
+
+test "punctuation and phonetic apostrophes normalize" {
+    assert(normalize_phrase("Hey, Or ke’ strator!", true, true) == "HEY OR KE' STRATOR")
+    assert(normalize_phrase("well-known_thing  `x`", false, false) == "well known thing x")
+    assert(normalize_phrase(" ... ", true, true) == "")
+    assert(normalize_phrase("Straße", true, true) == "STRASSE")
+    assert(normalize_phrase("İ", false, true) == "i̇")
+}
+
+test "unigram chooses score rather than longest match" {
+    let m = SentencePiece {}
+    m.pieces = [
+        Piece { text: "▁", score: -3.0 }, Piece { text: "▁HE", score: -2.0 },
+        Piece { text: "Y", score: -2.5 }, Piece { text: "H", score: -5.0 },
+        Piece { text: "E", score: -5.0 }, Piece { text: "▁HEY", score: -9.0 },
+    ]
+    for i in 0..m.pieces.len() { m.index.insert(m.pieces[i].text.clone(), i) }
+    m.max_bytes = 8
+    m.min_score = -9.0
+    let expected: Vec<str> = ["▁HE", "Y"]
+    assert(m.encode("HEY") == expected)
+    let unknown: Vec<str> = ["▁HE", "Y", "▁", "123"]
+    assert(m.encode("HEY 123") == unknown)
+    assert(m.encode("  HEY  \t 123 ") == unknown)
+}
+
+@derive(std.Json)
+priv struct PieceCase {
+    pub text: str
+    pub pieces: Vec<str>
+}
+
+@derive(std.Json)
+priv struct TokenCase {
+    pub text: str
+    pub normalized: str = ""
+    pub tokens: Vec<str> = []
+    pub error: bool = false
+}
+
+test "GigaSpeech segmentation matches the SentencePiece reference" {
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("PHRASEHOOK_TEST_MODELS") else {
+            std.test.skip("Set PHRASEHOOK_TEST_MODELS for SentencePiece reference tests")
+            return
+        }
+        let sp = SentencePiece.parse(std.sys.Fs.read("$dir/bpe.model")?)?
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("tests/data/sp_cases.jsonl")?.lines() {
+            let example: PieceCase = std.json.decode(line)?
+            // The reference library applies NFKC inside its encoder.
+            assert(sp.encode(nfkc(example.text)) == example.pieces)
+            count += 1
+        }
+        assert(count == 400)
+    }
+}
+
+test "GigaSpeech keyword normalization and token IDs match the reference" {
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("PHRASEHOOK_TEST_MODELS") else {
+            std.test.skip("Set PHRASEHOOK_TEST_MODELS for vocabulary reference tests")
+            return
+        }
+        let t = resolve_model(dir, "int8")?.load_tokenizer()?
+        let count: u64 = 0
+        for line in std.sys.Fs.read_text("tests/data/tok_cases.jsonl")?.lines() {
+            let example: TokenCase = std.json.decode(line)?
+            if example.error {
+                assert((try t.encode(example.text)).is_err())
+            } else {
+                assert(normalize_phrase(example.text, t.upper, t.apostrophe) == example.normalized)
+                let expected: Vec<i64> = []
+                for token in example.tokens { expected.push(t.tokens.get(token)?) }
+                assert(t.encode(example.text)? == expected)
+            }
+            count += 1
+        }
+        assert(count == 400)
+
+        let ids = t.encode("Hey Or ke’ strator")?
+        let expected: Vec<i64> = [
+            t.tokens.get("▁HE")?, t.tokens.get("Y")?, t.tokens.get("▁OR")?,
+            t.tokens.get("▁K")?, t.tokens.get("E")?, t.tokens.get("'")?,
+            t.tokens.get("▁ST")?, t.tokens.get("RA")?, t.tokens.get("T")?, t.tokens.get("OR")?,
+        ]
+        assert(ids == expected)
+    }
+}
