@@ -70,8 +70,11 @@ try {
     python tools/setup.py
     if ($LASTEXITCODE -ne 0) { throw "Runtime setup failed" }
     New-Item -ItemType Directory -Force $bin | Out-Null
-    $bloodTarget = if ($arch -eq 'aarch64') { 'windows-arm64' } else { 'windows-x64' }
-    blood build --target $bloodTarget -o "$bin/phrasehook.exe"
+    if ($arch -eq 'aarch64') {
+        python tools/windows-arm64-clang.py blood build --target windows-arm64 -o "$bin/phrasehook.exe"
+    } else {
+        blood build --target windows-x64 -o "$bin/phrasehook.exe"
+    }
     if ($LASTEXITCODE -ne 0) { throw "blood build failed ($LASTEXITCODE)" }
     Copy-Item "$bin/phrasehook.exe" "$bin/phrasehookw.exe" -Force
     # The same Blood entry point dispatches on its executable name. Mark the
