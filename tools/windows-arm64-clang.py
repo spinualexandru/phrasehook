@@ -29,8 +29,13 @@ def build(directory, command):
     shutil.copy2(compiler, local)
     copied = directory / "lib/clang" / resources.name
     shutil.copytree(resources, copied)
-    (copied / "include/intrin.h").write_bytes(header.replace(nop, b"__builtin_arm_nop();"))
-    return subprocess.call(command, env={**os.environ, "BLOOD_CC": str(local)})
+    include = copied / "include"
+    (include / "intrin.h").write_bytes(header.replace(nop, b"__builtin_arm_nop();"))
+    # Blood checks external includes against the Windows SDK search path.
+    # Declare only the copied compiler headers alongside the existing SDK.
+    env = dict(os.environ, BLOOD_CC=str(local))
+    env["INCLUDE"] = os.pathsep.join(filter(None, (env.get("INCLUDE"), str(include))))
+    return subprocess.call(command, env=env)
 
 
 if __name__ == "__main__":
