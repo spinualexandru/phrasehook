@@ -32,6 +32,8 @@ Use Clang, lld-link, the MSVC C++ Build Tools, and Windows SDK. In PowerShell, r
 
 For a native build on ARM64, open a fresh PowerShell session and run `./tools/windows-sdk.ps1 -Arch arm64`. The packaging script below selects the native target for both executables. CI runs the packaged service and installer checks on each architecture.
 
+On ARM64, if Clang's `intrin.h` uses inline assembly for `__nop`, the build needs write access to `LLVM/lib/clang` to stage a temporary compiler alongside the installed version. It uses the equivalent ARM builtin in the copy and removes the copy when the build exits.
+
 Microphone capture uses a Blood WASAPI/COM adapter. Control uses per-user named pipes with SID-restricted ACLs and server-identity checks. PowerShell supplies desktop toasts, WAV playback, and the tray adapter. The settings window uses Blood's `ui` and `ui.app` libraries.
 
 ## Layout

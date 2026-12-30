@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 
-def build(directory, command):
+def build(command):
     compiler = shutil.which(os.environ.get("BLOOD_CC") or "clang")
     if not compiler:
         sys.exit("Windows ARM64 builds require Clang on PATH or in BLOOD_CC")
@@ -22,22 +22,18 @@ def build(directory, command):
     if nop not in header:
         return subprocess.call(command)
 
-    # Clang looks for its resources relative to its executable. Keep the
-    # installed toolchain intact and retain Blood's package restrictions.
-    local = directory / "bin" / Path(compiler).name
-    local.parent.mkdir()
-    shutil.copy2(compiler, local)
-    copied = directory / "lib/clang" / resources.name
-    shutil.copytree(resources, copied)
-    include = copied / "include"
-    (include / "intrin.h").write_bytes(header.replace(nop, b"__builtin_arm_nop();"))
-    # Blood checks external includes against the Windows SDK search path.
-    # Declare only the copied compiler headers alongside the existing SDK.
-    env = dict(os.environ, BLOOD_CC=str(local))
-    env["INCLUDE"] = os.pathsep.join(filter(None, (env.get("INCLUDE"), str(include))))
-    return subprocess.call(command, env=env)
+    # Blood 0.0.28 accepts Clang's built-in headers under LLVM/lib/clang
+    # on Windows. Stage a separate compiler there, beside the installed
+    # version. Clang finds its resources relative to its executable.
+    with tempfile.TemporaryDirectory(dir=resources.parent, prefix="phrasehook-") as temp:
+        local = Path(temp) / "bin" / Path(compiler).name
+        local.parent.mkdir()
+        shutil.copy2(compiler, local)
+        copied = Path(temp) / "lib/clang" / resources.name
+        shutil.copytree(resources, copied)
+        (copied / "include/intrin.h").write_bytes(header.replace(nop, b"__builtin_arm_nop();"))
+        return subprocess.call(command, env={**os.environ, "BLOOD_CC": str(local)})
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="phrasehook-clang-") as temp:
-        sys.exit(build(Path(temp), sys.argv[1:]))
+    sys.exit(build(sys.argv[1:]))
