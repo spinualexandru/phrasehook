@@ -81,7 +81,8 @@ jobs:
             target/dist/*.AppImage.zsync
           if-no-files-found: error
 
-  # The Windows zip, built natively on each architecture, after the workspace's tests pass there.
+  # Blood 0.0.28 only ships an x64 Windows compiler. Its test runner always
+  # targets x64, while the packaged executables and smoke tests use the host OS.
   windows:
     strategy:
       matrix:
@@ -110,22 +111,9 @@ jobs:
           Expand-Archive "$env:RUNNER_TEMP/$name" "$env:RUNNER_TEMP/blood"
           $compiler = Get-ChildItem "$env:RUNNER_TEMP/blood" -Recurse -Filter blood.exe | Select-Object -First 1
           $compiler.DirectoryName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-      - name: Configure Windows SDK
+      - name: Test (x64)
         run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vs) { throw 'MSVC C++ Build Tools were not found' }
-          $arch = if ('${{ matrix.arch }}' -eq 'aarch64') { 'arm64' } else { 'x64' }
-          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
-          $settings = & cmd.exe /d /s /c "`"$devcmd`" -no_logo -arch=$arch -host_arch=x64 && set"
-          if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the Windows SDK' }
-          foreach ($line in $settings) {
-            if ($line -match '^(INCLUDE|LIB|LIBPATH|PATH)=(.*)$') {
-              "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-            }
-          }
-      - name: Test
-        run: |
+          ./tools/windows-sdk.ps1 -Arch x64
           python tools/setup.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           blood pkg fetch
@@ -138,7 +126,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build
         # Fetches the pinned, checksummed Inno Setup for the installer.
-        run: packaging/windows/build.ps1 -InstallInnoSetup
+        run: |
+          $arch = if ('${{ matrix.arch }}' -eq 'aarch64') { 'arm64' } else { 'x64' }
+          ./tools/windows-sdk.ps1 -Arch $arch
+          ./packaging/windows/build.ps1 -InstallInnoSetup
       - name: Start the zip's binary
         run: |
           $zip = Get-ChildItem target/dist/phrasehook-*-pc-windows-msvc.zip | Select-Object -First 1

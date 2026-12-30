@@ -28,7 +28,9 @@ tools/linux-blood build -o target/blood/phrasehook
 
 ### Windows
 
-Use Clang, lld-link, the MSVC C++ Build Tools, and Windows SDK in a developer shell. Run `python tools/setup.py`, `blood pkg fetch`, and `blood build -o target/blood/phrasehook.exe`, or use the packaging script below for both executables.
+Use Clang, lld-link, the MSVC C++ Build Tools, and Windows SDK. In PowerShell, run `./tools/windows-sdk.ps1 -Arch x64`, `python tools/setup.py`, and `blood pkg fetch`. Blood 0.0.28 builds Windows tests for x64 even on ARM64. Run `blood test --engine native --timeout 1200` in this shell.
+
+For a native build on ARM64, open a fresh PowerShell session and run `./tools/windows-sdk.ps1 -Arch arm64`. The packaging script below selects the native target for both executables. CI runs the packaged service and installer checks on each architecture.
 
 Microphone capture uses a Blood WASAPI/COM adapter. Control uses per-user named pipes with SID-restricted ACLs and server-identity checks. PowerShell supplies desktop toasts, WAV playback, and the tray adapter. The settings window uses Blood's `ui` and `ui.app` libraries.
 

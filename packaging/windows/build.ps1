@@ -84,6 +84,10 @@ try {
         $pe = $reader.ReadInt32()
         $stream.Position = $pe
         if ($reader.ReadUInt32() -ne 0x00004550) { throw 'Invalid PE signature' }
+        # Windows on ARM can also run x64 binaries, so starting the executable
+        # alone cannot confirm that we built the requested architecture.
+        $machine = if ($arch -eq 'aarch64') { 0xAA64 } else { 0x8664 }
+        if ($reader.ReadUInt16() -ne $machine) { throw "Wrong PE machine type for $arch" }
         $stream.Position = $pe + 24 + 68
         $stream.WriteByte(2)
         $stream.WriteByte(0)
