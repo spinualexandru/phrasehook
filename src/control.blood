@@ -48,6 +48,11 @@ pub struct ControlState {
     pub reload_reply: str = ""
 }
 
+pub fn ControlState.set_paused(mut c: ControlState, paused: bool) {
+    if c.status.paused != paused { c.reset = true }
+    c.status.paused = paused
+}
+
 /// None means the caller must wait for the next reload result.
 pub fn ControlState.reply(mut c: ControlState, text: str) -> Option<Status> {
     let request: ControlRequest = std.json.decode(text) catch {
@@ -60,8 +65,7 @@ pub fn ControlState.reply(mut c: ControlState, text: str) -> Option<Status> {
         "status" => {},
         "pause" | "resume" | "toggle" => {
             let paused = if request.command == "toggle" { !c.status.paused } else { request.command == "pause" }
-            if c.status.paused != paused { c.reset = true }
-            c.status.paused = paused
+            c.set_paused(paused)
             reply.paused = paused
         },
         "reload" => {

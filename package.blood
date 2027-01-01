@@ -1,6 +1,6 @@
 Package {
     name: "phrasehook"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "phrasehook.main"
     src: "src"
     windows: Windows {
@@ -17,9 +17,10 @@ Package {
             "CreateNamedPipeW", "ConnectNamedPipe", "DisconnectNamedPipe", "SetNamedPipeHandleState",
             "GetNamedPipeServerProcessId", "OpenProcess", "GetProcAddress", "GetModuleHandleW", "RegGetValueW",
             "CreateMutexW", "ReleaseMutex", "CreateEventW", "SetEvent", "ResetEvent", "WaitForSingleObject",
-            "CommandLineToArgvW"]
+            "CommandLineToArgvW", "phrasehook_tray_open", "phrasehook_tray_poll", "phrasehook_tray_close"]
         links: [
             Link { target: "windows", libs: ["ole32", "advapi32", "shell32"] }
+            Link { target: "linux", c_sources: ["native/tray.c"], libs: ["systemd", "png"] }
         ]
     }
     deps: [

@@ -54,7 +54,17 @@ If something doesn't work, `phrasehook doctor` checks your microphone, models an
 
 **Save changes** validates the configuration, detects external edits, and writes atomically. The running service picks up the change automatically. Editing individual fields preserves neighboring TOML comments and layout.
 
-The window uses native desktop decorations. Closing hides it when a tray adapter is available (optional `yad` on Linux, Windows Forms via PowerShell on Windows). Use the tray menu to reopen, pause, resume, or quit. Otherwise closing quits the settings window.
+Closing Settings leaves the background service running.
+
+## System tray
+
+While the service is running, right-click the Phrasehook icon in the system tray:
+
+- **Disable** pauses detection. The menu then shows **Enable** to resume it.
+- **Settings** opens the configuration used by the running service.
+- **Quit** stops the service and removes the icon. It leaves your start-at-login preference unchanged.
+
+Linux needs a panel with StatusNotifierItem support. On GNOME, you may need the AppIndicator extension. The service also works without a tray.
 
 ## Configuration
 

@@ -50,6 +50,9 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.3.0" date="2027-01-02">
+      <description><p>Pause or resume detection, open settings, and stop the service from the system tray.</p></description>
+    </release>
     <release version="0.2.0" date="2026-12-30">
       <description><p>Blood-native inference, daemon, and desktop settings.</p></description>
     </release>

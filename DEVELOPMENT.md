@@ -15,7 +15,7 @@ For a manual build, run `python3 tools/setup.py` and `blood pkg fetch` from the 
 
 ### Linux
 
-Install development packages for Wayland, xkbcommon, XCB, XCB RandR, HarfBuzz, Fontconfig, and FreeType. Install a Vulkan loader and driver for the settings window. Capture uses `pw-cat`, `parec`, or `arecord`. Notifications use `notify-send` and playback uses `pw-play`, `paplay`, `ffplay`, or `aplay`. The optional tray adapter uses `yad`.
+Install development packages for Wayland, xkbcommon, XCB, XCB RandR, HarfBuzz, Fontconfig, FreeType, libsystemd and libpng. Install a Vulkan loader and driver for the settings window. Capture uses `pw-cat`, `parec`, or `arecord`. Notifications use `notify-send` and playback uses `pw-play`, `paplay`, `ffplay`, or `aplay`.
 
 On Linux x86_64 and aarch64, `tools/linux-blood` uses installed wgpu-native v29 headers and libraries when available. Otherwise, install `bubblewrap`, `curl`, and `unzip`. The wrapper downloads the checksummed renderer into `target/wgpu-native` and exposes its headers at `/usr/local/include` in a temporary mount namespace for the compiler. This requires unprivileged user namespaces. Keep the local library beside the build tree. Release packages bundle their own copy.
 
@@ -46,7 +46,8 @@ Microphone capture uses a Blood WASAPI/COM adapter. Control uses per-user named 
 | `models`, `actions`, `capture` | Verified downloads, bounded action workers, microphone adapters |
 | `control`, `daemon`, `service` | Control protocol, reload/reconnect lifecycle, login services |
 | `windows`, `windows_service`, `supervisor` | Native Windows audio/control and bounded daemon restarts |
-| `editor`, `gui`, `tray` | Comment-aware atomic configuration editing and native settings UI |
+| `editor`, `gui` | Comment-aware atomic configuration editing and native settings UI |
+| `tray`, `../native/tray.c` | Daemon tray controls, Windows Forms helper and Linux StatusNotifierItem |
 | `cli`, `main` | CLI parsing and capability wiring |
 
 Inference uses the CPU provider. Chinese pinyin conversion is not implemented.
@@ -70,7 +71,7 @@ python3 tools/smoke-inference.py target/blood/phrasehook /path/to/sherpa-onnx-kw
 
 The Linux smoke tests isolate configuration, data, and runtime directories. They exercise reloads during model installation, service validation, log rotation, signal handling, and cleanup with substitute microphone and systemd commands. The inference test uses real audio, including a 96 kHz recording, and sends webhooks to a loopback server.
 
-The window test needs `xvfb`, `xauth`, `xwininfo`, fonts, and a Vulkan driver such as Mesa lavapipe. It verifies an explicit startup failure without a display, opens the settings window under Xvfb, answers its initial status request with a simulated daemon, and quits through the tray. CI repeats this test on the packaged AppImage. The Windows service smoke test runs on a disposable GitHub-hosted runner. Verify real microphones and device switching on each OS.
+The window test needs `xvfb`, `xauth`, `python3-xlib`, `dbus-daemon`, `python3-dbus`, `python3-gi`, fonts, and a Vulkan driver such as Mesa lavapipe. It verifies an explicit startup failure without a display, opens the settings window under Xvfb, and answers its initial status request with a simulated daemon. It then runs the real daemon against a private D-Bus tray watcher to test the icon, menu actions, CLI changes, panel restart and shutdown. CI repeats this test on the packaged AppImage. The Windows service smoke test runs on a disposable GitHub-hosted runner. Verify real microphones and device switching on each OS.
 
 Unicode tables are generated from the Unicode 17.0.0 files `UnicodeData.txt`,
 `DerivedNormalizationProps.txt` and `SpecialCasing.txt`.
@@ -96,8 +97,10 @@ GUI commands run in two bounded workers. The window tracks pending commands by
 tag so each button can show its own progress. A status check runs every five
 seconds. It updates the service summary silently and leaves notices and other
 commands alone. Closing the application cancels active commands and reaps their
-processes. Tray helpers communicate fixed messages over stdout. Losing a helper
-restores the window. Closing without a helper quits.
+processes. The daemon owns the tray independently of the settings window. Linux
+uses sd-bus to register with the panel and serve a D-Bus menu. Windows uses a
+PowerShell helper with a pipe in each direction for state updates and clicks.
+Both use the same pause and shutdown paths as the daemon controls.
 
 ## Packaging
 

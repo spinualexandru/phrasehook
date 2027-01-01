@@ -1,76 +1,147 @@
 namespace phrasehook
 
-/// Desktop tray adapters send fixed messages to the Blood window over their stdout pipe.
-/// Linux desktops without a tray host/helper retain ordinary close-to-quit behavior.
-pub fn tray_command() -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
-    if std.os.target() is .Windows {
-        return .Some(powershell_command(r#"
+@target(os: "linux")
+pub extern service LinuxTray {
+    fn open() -> u64 = "phrasehook_tray_open"
+    fn poll(handle: u64, paused: i32) -> i32 = "phrasehook_tray_poll"
+    fn close(handle: u64) = "phrasehook_tray_close"
+}
+
+// The Windows helper owns the message loop. stdin carries the daemon's paused
+// flag and stdout carries one byte per selection, using the same IDs as Linux.
+priv const WINDOWS_TRAY_SETUP: str = r#"
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+$exe = [Diagnostics.Process]::GetProcessById(DAEMON_PID).MainModule.FileName
 $tray = New-Object System.Windows.Forms.NotifyIcon
-$tray.Icon = [System.Drawing.SystemIcons]::Application
+$tray.Icon = [Drawing.Icon]::ExtractAssociatedIcon($exe)
 $tray.Text = 'Phrasehook'
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$open = $menu.Items.Add('Open settings')
-$toggle = $menu.Items.Add('Pause / resume listening')
-$quit = $menu.Items.Add('Quit settings')
-$open.add_Click({ [Console]::WriteLine('open'); [Console]::Out.Flush() })
-$toggle.add_Click({ [Console]::WriteLine('toggle'); [Console]::Out.Flush() })
-$quit.add_Click({ [Console]::WriteLine('quit'); [Console]::Out.Flush() })
-$tray.add_DoubleClick({ [Console]::WriteLine('open'); [Console]::Out.Flush() })
+$toggle = $menu.Items.Add('Disable')
+$settings = $menu.Items.Add('Settings')
+$quit = $menu.Items.Add('Quit')
+$events = [Console]::OpenStandardOutput()
+$toggle.add_Click({ if ($toggle.Text -eq 'Disable') { $events.WriteByte(1) } else { $events.WriteByte(2) } })
+$settings.add_Click({ $events.WriteByte(3) })
+$quit.add_Click({ $events.WriteByte(4) })
+$tray.add_DoubleClick({ $events.WriteByte(3) })
 $tray.ContextMenuStrip = $menu
-$tray.Visible = $true
-try { [System.Windows.Forms.Application]::Run() } finally { $tray.Dispose() }
-"#))
+$status = [Console]::OpenStandardInput()
+$flag = New-Object byte[] 1
+$script:read = $status.ReadAsync($flag, 0, 1)
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 100
+$timer.add_Tick({
+    if (!$script:read.IsCompleted) { return }
+    if ($script:read.IsFaulted -or $script:read.Result -eq 0) {
+        [Windows.Forms.Application]::ExitThread()
+        return
     }
-    if std.sys.which("yad", .BinaryOnly).is_none() { return .None }
-    let command = std.sys.command("yad")
-    command.args = ["--notification", "--image=audio-input-microphone", "--text=Phrasehook",
-        "--command=echo open", "--menu=Open settings!echo open|Pause / resume!echo toggle|Quit settings!echo quit"]
-    .Some(move command)
+    $toggle.Text = if ($flag[0]) { 'Enable' } else { 'Disable' }
+    $script:read = $status.ReadAsync($flag, 0, 1)
+})
+"#
+
+priv fn windows_tray(pid: u32, start: str) -> std.sys.Command needs { std.sys.Env } {
+    let script = WINDOWS_TRAY_SETUP.replace("DAEMON_PID", "$pid")
+    script.push(start)
+    script.push(r#"
+$timer.Start()
+try { [Windows.Forms.Application]::Run() } finally { $tray.Dispose(); $timer.Dispose() }
+"#)
+    let cmd = powershell_command(script)
+    if std.sys.Env.var_non_empty("SystemRoot") is .Some(root) {
+        cmd.program = std.path.join_in(.Windows, root, r"System32\WindowsPowerShell\v1.0\powershell.exe")
+    }
+    cmd
 }
 
 pub struct Tray {
-    priv children: Vec<std.sys.IoChild>
-    priv pending: str = ""
+    priv linux: u64 = 0
+    priv windows: Vec<std.sys.IoChild>
+    priv paused: bool = false
+    priv settings: Vec<ActionChild>
 }
 
-pub fn Tray.open() -> Tray needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let children = Vec.new_linear<std.sys.IoChild>()
-    if tray_command() is .Some(command) {
-        let result = try std.sys.spawn_io(command, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+pub fn Tray.open(enabled: bool) -> Tray needs { LinuxTray, std.sys.Process, std.sys.Env } {
+    let tray = Tray { windows: Vec.new_linear<std.sys.IoChild>(), settings: Vec.new_linear<ActionChild>() }
+    if !enabled { return move tray }
+    if std.os.target() is .Windows {
+        let cmd = windows_tray(std.sys.Process.pid(), r"$tray.Visible = $true")
+        let result = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true,
         })
-        if move result is .Ok(child) { children.push_linear(move child) }
+        if move result is .Ok(child) { tray.windows.push_linear(move child) }
+    } else {
+        tray.linux = LinuxTray.open()
     }
-    Tray { children }
+    move tray
 }
 
-pub fn Tray.available(t: Tray) -> bool { !t.children.is_empty() }
-
-pub fn Tray.close(move t: Tray) needs { std.sys.Process } {
-    let Tray { children, pending: _ } = move t
-    children.drain_with { move child => child.abort() }
+pub fn Tray.close(move t: Tray) needs { LinuxTray, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let Tray { linux, windows, settings, paused: _ } = move t
+    if std.os.target() is .Linux && linux != 0 { LinuxTray.close(linux) }
+    windows.drain_with { move child =>
+        child.close_stdin()
+        let _ = child.wait_within(500000000) ?? .None
+        child.abort()
+    }
+    finish_children(move settings)
 }
 
-pub fn Tray.poll(mut t: Tray) -> Vec<str> needs { std.sys.Process } {
-    if t.children.is_empty() { return [] }
+priv fn Tray.select(mut t: Tray, event: i32, mut state: ControlState, log: str)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    match event {
+        1 => state.set_paused(true),
+        2 => state.set_paused(false),
+        3 => {
+            if !t.settings.is_empty() { return }
+            try {
+                let cmd = std.sys.command(daemon_executable()?)
+                cmd.args = ["gui", "--config", state.status.config_path.clone()]
+                let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                    stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true,
+                })?
+                t.settings.push_linear(ActionChild { child, program: "Settings", log_file: log.clone() })
+            } catch {
+                Error { message } => log_line(log, message),
+                std.sys.IoError { kind, path } => log_line(log, "Cannot open settings ($kind): $path"),
+            }
+        },
+        4 => state.stop = true,
+        _ => {},
+    }
+}
+
+pub fn Tray.poll(mut t: Tray, mut state: ControlState, log: str)
+    needs { LinuxTray, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    reap_children(mut t.settings)
+    if std.os.target() is .Linux && t.linux != 0 {
+        let event = LinuxTray.poll(t.linux, if state.status.paused { 1 } else { 0 })
+        if event < 0 {
+            LinuxTray.close(t.linux)
+            t.linux = 0
+        } else { t.select(event, mut state, log) }
+    }
+    if t.windows.is_empty() { return }
     let bytes = std.bytes.Bytes.new()
-    let count = t.children[0].read_stdout_within(mut bytes, 1000000) catch {
-        std.sys.IoError { kind: .TimedOut, .. } => return [],
+    let count = t.windows[0].read_stdout_within(mut bytes, 0) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return t.sync_windows(state.status.paused),
         std.sys.IoError { .. } => 0,
     }
     if count == 0 {
-        let children = std.mem.replace(mut t.children, Vec.new_linear<std.sys.IoChild>())
+        let children = std.mem.replace(mut t.windows, Vec.new_linear<std.sys.IoChild>())
         children.drain_with { move child => child.abort() }
-        return ["open"]
+        return
     }
-    t.pending.push(bytes.to_str() ?? "")
-    if t.pending.len() > 4096 { t.pending = "" }
-    let messages: Vec<str> = []
-    while (try t.pending.find("\n")) is .Ok(at) {
-        messages.push(t.pending[0..at].trim())
-        t.pending = t.pending[at + 1..t.pending.len()].clone()
+    for event in bytes.view_of() { t.select(event.to_i32(), mut state, log) }
+    t.sync_windows(state.status.paused)
+}
+
+priv fn Tray.sync_windows(mut t: Tray, paused: bool) {
+    if paused != t.paused {
+        let flag: Vec<u8> = [if paused { 1 } else { 0 }]
+        if (t.windows[0].write_some(flag) ?? 0) == 1 { t.paused = paused }
     }
-    messages
 }

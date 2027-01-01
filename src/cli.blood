@@ -2,7 +2,7 @@ namespace phrasehook
 
 /// Local open-vocabulary wake word engine and desktop settings.
 @derive(cli.Command)
-@cli.Command(name: "phrasehook", version: "0.2.0")
+@cli.Command(name: "phrasehook", version: "0.3.0")
 pub enum CommandLine {
     /// Create a starter configuration and download the speech models.
     Init {
@@ -178,7 +178,7 @@ priv fn test_wav(cfg: Config, path: str, execute: bool, json: bool)
 
 pub fn run_cli(request: CommandLine) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks,
-        std.sys.Net, std.sys.Unix, std.sys.Signals, std.os.Libc, http.Client, ui.WindowHost, WinApi, WinCalls, std.Unsafe }
+        std.sys.Net, std.sys.Unix, std.sys.Signals, std.os.Libc, http.Client, ui.WindowHost, WinApi, WinCalls, LinuxTray, std.Unsafe }
     fails { Error, AlreadyRunning, std.sys.IoError, std.Malformed, audio.Error, onnxrt.Error } {
     match request {
         .Init { config, format, force, download } => {

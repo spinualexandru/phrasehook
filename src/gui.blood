@@ -27,8 +27,6 @@ pub enum GuiMessage {
     RuleAdvanced(u64)
     Dismiss
     HideDevices
-    Close
-    Show
     Quit
 }
 
@@ -306,7 +304,7 @@ priv fn gui_result(mut s: GuiState, result: GuiResult, mut cmds: ui.Cmds<GuiMess
 priv fn gui_update(mut s: GuiState, move message: GuiMessage, mut cmds: ui.Cmds<GuiMessage>,
     queue: std.sync.Channel<GuiWork>, results: std.sync.Channel<GuiResult>)
     needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
-    let refresh_models = message is .Page(_) || message is .Show || message is .Poll
+    let refresh_models = message is .Page(_) || message is .Poll
     match move message {
         .Noop => {},
         .Page(page) => s.page = move page,
@@ -316,8 +314,6 @@ priv fn gui_update(mut s: GuiState, move message: GuiMessage, mut cmds: ui.Cmds<
         .RuleAdvanced(i) => s.rules[i].advanced = !s.rules[i].advanced,
         .Dismiss => s.message = "",
         .HideDevices => s.devices = "",
-        .Close => { if s.tray { s.visible = false } else { cmds.quit() } },
-        .Show => s.visible = true,
         .Quit => cmds.quit(),
         .Setting { path, value, string } => s.settings.insert(move path, if string { std.json.encode(value) } else { value }),
         .Name { index, value } => s.names[index].name = move value,
@@ -396,8 +392,6 @@ priv fn gui_update(mut s: GuiState, move message: GuiMessage, mut cmds: ui.Cmds<
             fresh.status = s.status.clone()
             fresh.has_status = s.has_status
             fresh.devices = s.devices.clone()
-            fresh.tray = s.tray
-            fresh.visible = s.visible
             s = move fresh
         },
         .Command { args, tag } => gui_enqueue(mut s, move args, tag, mut cmds, queue),
@@ -410,7 +404,7 @@ priv fn gui_update(mut s: GuiState, move message: GuiMessage, mut cmds: ui.Cmds<
             if !s.pending.is_empty() { cmds.after(std.time.Duration { ns: 100000000 }, .Collect) }
         },
     }
-    if refresh_models && s.visible && s.page == "General" { s.installed = installed_models(s.models_root) }
+    if refresh_models && s.page == "General" { s.installed = installed_models(s.models_root) }
 }
 
 pub fn run_gui(path: str) -> u8
@@ -430,19 +424,16 @@ pub fn run_gui(path: str) -> u8
         defer { queue.close()
             std.tasks.Task.join_ok(move worker1)
             std.tasks.Task.join_ok(move worker2) }
-        let tray = Tray.open()
-        defer { tray.close() }
-        state.tray = tray.available()
         let runner = ui.app.Runner.open<u64, GuiMessage>()
         defer { runner.close() }
         runner.set_idle_wait_ms(50)
         runner.set_quit_policy(.Explicit)
-        while runner.next(mut state, { state, mut shell =>
+        while runner.next(mut state, { _, mut shell =>
             shell.window_with(0, "Phrasehook", ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.Size { w: 1100.0, h: 800.0 }, visible: state.visible },
+                kind: .Standard { initial_size: ui.Size { w: 1100.0, h: 800.0 }, visible: true },
                 capacity: 2048,
             })
-            shell.on_close(.Close)
+            shell.on_close(.Quit)
             shell.on_quit(.Quit)
             // A one-shot at the start of the monotonic clock is due on the first turn.
             shell.at("initial-status", 0u64, .Poll)
@@ -457,24 +448,6 @@ pub fn run_gui(path: str) -> u8
             if runner.has_open_error(0) {
                 fail Error { message: "Could not open the Phrasehook settings window. Check your display and graphics driver." }
             }
-            for event in tray.poll() {
-                let message: GuiMessage = match event {
-                    "open" => .Show,
-                    "toggle" => .Command { args: ["toggle"], tag: "toggle" },
-                    "quit" => .Quit,
-                    _ => continue,
-                }
-                let _ = runner.send(mut state, 0, move message) { mut state, move message, mut commands =>
-                    gui_update(mut state, move message, mut commands, queue, results) catch {
-                        Error { message } => state.report(message, true),
-                        std.sys.IoError { kind, path: file } => state.report("Tray I/O error ($kind): $file", true),
-                        std.Malformed { at } => state.report("Invalid text at byte $at", true),
-                    }
-                }
-            }
-            let available = tray.available()
-            if state.tray && !available { state.visible = true }
-            state.tray = available
         }
         0
     }

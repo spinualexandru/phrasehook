@@ -1,0 +1,33 @@
+namespace phrasehook
+
+@target(os: "windows")
+test "Windows tray sends menu clicks and updates the listening action from daemon state" {
+    provide { std.sys.Host } {
+        // Drive the real Forms menu without displaying an icon on the test desktop.
+        let cmd = windows_tray(std.sys.Process.pid(), r#"
+if (($menu.Items.Text -join ',') -ne 'Disable,Settings,Quit') { throw 'Unexpected tray menu' }
+$toggle.PerformClick()
+$timer.add_Tick({
+    if ($toggle.Text -eq 'Enable') {
+        $toggle.PerformClick()
+        $settings.PerformClick()
+        $quit.PerformClick()
+        [Windows.Forms.Application]::ExitThread()
+    }
+})
+"#)
+        cmd.timeout_ns = 15000000000
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true,
+        })?
+        defer { child.abort() }
+        let events = std.bytes.Bytes.new()
+        assert(child.read_stdout_some(mut events)? == 1)
+        let paused: Vec<u8> = [1]
+        child.write_all(paused)?
+        while events.len() < 4 { assert(child.read_stdout_some(mut events)? > 0) }
+        let expected: Vec<u8> = [1, 2, 3, 4]
+        assert(events.view_of().to_vec() == expected)
+        assert(child.wait_within(5000000000)? == .Some(.Code(0)))
+    }
+}

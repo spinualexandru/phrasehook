@@ -76,26 +76,26 @@ priv fn build_engine(config_file: str, supplied: Option<Config>) -> EngineBuild
     }
 }
 
-priv fn poll_daemon(mut servers: Vec<ControlServer>, mut state: ControlState, watcher: std.sys.SignalWatcher)
-    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Signals, WinApi, WinCalls, std.Unsafe }
+priv fn poll_daemon(mut servers: Vec<ControlServer>, mut state: ControlState, watcher: std.sys.SignalWatcher,
+    mut tray: Tray, log: str)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Signals, WinApi, WinCalls, std.Unsafe,
+        LinuxTray, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio }
     fails { std.sys.IoError } {
     for server in mut servers { server.tick(mut state) }
     while std.sys.Signals.try_recv(watcher)? is .Some(signal) {
         match signal {
             .Int | .Term => state.stop = true,
             .Hup | .Usr2 => state.reload = true,
-            .Usr1 => {
-                state.status.paused = !state.status.paused
-                state.reset = true
-            },
+            .Usr1 => state.set_paused(!state.status.paused),
             _ => {},
         }
     }
+    if !state.stop { tray.poll(mut state, log) }
 }
 
 pub fn run_daemon(options: RunOptions, supplied: Option<Config>)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock,
-        std.sys.Net, std.sys.Unix, std.sys.Signals, std.tasks.Tasks, http.Client, std.os.Libc, WinApi, WinCalls, std.Unsafe }
+        std.sys.Net, std.sys.Unix, std.sys.Signals, std.tasks.Tasks, http.Client, std.os.Libc, WinApi, WinCalls, LinuxTray, std.Unsafe }
     fails { Error, AlreadyRunning, std.sys.IoError, std.Malformed, onnxrt.Error } {
     // Record the file before reading it. A model download can take minutes and the
     // first poll must catch any edits made while it was in progress.
@@ -104,6 +104,8 @@ pub fn run_daemon(options: RunOptions, supplied: Option<Config>)
     let servers = Vec.new_linear<ControlServer>()
     defer { servers.drain_with { move s => s.close() } }
     if options.control { servers.push_linear(ControlServer.open()?) }
+    let tray = Tray.open(options.control)
+    defer { tray.close() }
     let signals: Vec<std.sys.Signal> = if std.os.target() is .Windows { [.Int, .Term] }
         else { [.Int, .Term, .Hup, .Usr1, .Usr2] }
     let watcher = std.sys.Signals.open(signals)?
@@ -118,7 +120,7 @@ pub fn run_daemon(options: RunOptions, supplied: Option<Config>)
             provide { std.sys.Env.Fixed(env.clone()) } { build_engine(options.config, .Some(config.clone())) }
         }
         while !std.tasks.Task.is_finished(task) {
-            poll_daemon(mut servers, mut state, watcher) catch {
+            poll_daemon(mut servers, mut state, watcher, mut tray, options.log_file) catch {
                 e => { std.tasks.Task.cancel(move task)
                     fail e },
             }
@@ -150,15 +152,16 @@ pub fn run_daemon(options: RunOptions, supplied: Option<Config>)
             std.tasks.Task.join_ok(move worker2)
         }
         log_line(options.log_file, "Listening (${engine.keywords.len()} acoustic phrases, $backend)")
-        listen(options, stamp, env, mut state, mut engine, mut servers, watcher, queue)?
+        listen(options, stamp, env, mut state, mut engine, mut servers, watcher, queue, mut tray)?
     }
     log_line(options.log_file, "Stopped")
 }
 
 priv fn listen(options: RunOptions, initial: Option<std.sys.Stat>, env: std.sys.EnvMap, mut state: ControlState,
-    mut engine: Engine, mut servers: Vec<ControlServer>, watcher: std.sys.SignalWatcher, queue: std.sync.Channel<ActionJob>)
+    mut engine: Engine, mut servers: Vec<ControlServer>, watcher: std.sys.SignalWatcher, queue: std.sync.Channel<ActionJob>,
+    mut tray: Tray)
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock,
-        std.sys.Net, std.sys.Unix, std.sys.Signals, std.tasks.Tasks, http.Client, std.os.Libc, WinApi, WinCalls, std.Unsafe }
+        std.sys.Net, std.sys.Unix, std.sys.Signals, std.tasks.Tasks, http.Client, std.os.Libc, WinApi, WinCalls, LinuxTray, std.Unsafe }
     fails { Error, std.sys.IoError, onnxrt.Error } {
     let started = std.sys.Clock.now()
     let stamp = initial
@@ -174,7 +177,7 @@ priv fn listen(options: RunOptions, initial: Option<std.sys.Stat>, env: std.sys.
         while !state.stop {
             let now = std.sys.Clock.now()
             state.status.uptime_seconds = (now - started).to_f64() / 1.0e9
-            poll_daemon(mut servers, mut state, watcher)?
+            poll_daemon(mut servers, mut state, watcher, mut tray, options.log_file)?
             if state.stop { break }
             if !builds.is_empty() && std.tasks.Task.is_finished(builds[0]) {
                 let task = builds.pop_linear() catch { NotFound {} => fail Error { message: "Missing reload task" } }

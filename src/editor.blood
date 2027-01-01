@@ -331,8 +331,6 @@ pub struct GuiState {
     pub diagnostics_error: bool = false
     pub manage: bool = false
     pub advanced: bool = false
-    pub visible: bool = true
-    pub tray: bool = false
     pub executable: str
 }
 

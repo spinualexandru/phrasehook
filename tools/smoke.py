@@ -46,6 +46,7 @@ with open({str(frames)!r}, "ab", buffering=0) as ticks:
 """)
     capture.chmod(0o755)
     env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(root / "config"),
+               DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/no-bus",
                XDG_DATA_HOME=str(root / "data"), PHRASEHOOK_MODELS=str(downloads),
                PATH=str(tools) + os.pathsep + os.environ.get("PATH", ""))
     env.pop("PHRASEHOOK_CONFIG", None)

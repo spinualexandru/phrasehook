@@ -9,7 +9,7 @@ apt-get update
 apt-get install -y --no-install-recommends \
     build-essential pkg-config ca-certificates curl file git python3 patchelf unzip \
     libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
-    libharfbuzz-dev libfontconfig1-dev libfreetype-dev \
+    libharfbuzz-dev libfontconfig1-dev libfreetype-dev libsystemd-dev libpng-dev \
     desktop-file-utils appstream zsync gnupg
 
 if ! command -v clang-21 >/dev/null; then

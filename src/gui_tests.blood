@@ -196,25 +196,18 @@ test "settings messages save structured actions and preserve runtime state on re
         assert(actions.len() == 3 && actions[2].url == .Some("http://localhost/hook"))
         assert(state.original.contains("# Phrasehook"))
         assert(state.settings.is_empty())
-        state.tray = true
-        state.visible = false
         state.has_status = true
         let _ = state.pending.insert("status")
         state.devices = "default"
         state.names[0].name = "Unsaved"
         gui_update(mut state, .Revert, mut commands, queue, results)?
         assert(state.names[0].name == "Atlas")
-        assert(state.tray && !state.visible && state.has_status)
+        assert(state.has_status)
         assert(state.pending.contains("status") && state.devices == "default")
         assert(results.send(GuiResult { tag: "status", success: true, text: std.json.encode(Status { paused: true, pid: 123 }) }).is_ok())
         gui_update(mut state, .Collect, mut commands, queue, results)?
         assert(state.status.paused && state.status.pid == 123 && state.pending.is_empty())
-        gui_update(mut state, .Show, mut commands, queue, results)?
-        assert(state.visible)
-        gui_update(mut state, .Close, mut commands, queue, results)?
-        assert(!state.visible && commands.is_empty())
-        state.tray = false
-        gui_update(mut state, .Close, mut commands, queue, results)?
+        gui_update(mut state, .Quit, mut commands, queue, results)?
         assert(commands.pop() is .Some(.Quit))
     }
 }

@@ -8,6 +8,7 @@ on:
     paths:
       - "packaging/**"
       - "src/**/*.blood"
+      - "native/**"
       - "tests/**"
       - "tools/**"
       - "vendor/onnxrt.rev"
@@ -45,7 +46,7 @@ jobs:
       - name: Install build tools
         run: |
           packaging/setup-ubuntu.sh
-          apt-get install -y --no-install-recommends xvfb xauth x11-utils libvulkan1 mesa-vulkan-drivers fonts-dejavu-core
+          apt-get install -y --no-install-recommends xvfb xauth python3-xlib dbus-daemon python3-dbus python3-gi libvulkan1 mesa-vulkan-drivers fonts-dejavu-core
           echo "BLOOD_CC=clang-21" >> "$GITHUB_ENV"
       - name: Check and test Blood
         run: |
