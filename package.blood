@@ -18,7 +18,9 @@ Package {
             "GetNamedPipeServerProcessId", "OpenProcess", "GetProcAddress", "GetModuleHandleW", "RegGetValueW",
             "CreateMutexW", "ReleaseMutex", "CreateEventW", "SetEvent", "ResetEvent", "WaitForSingleObject",
             "CommandLineToArgvW"]
-        windows: Link { libs: ["ole32", "advapi32", "shell32"] }
+        links: [
+            Link { target: "windows", libs: ["ole32", "advapi32", "shell32"] }
+        ]
     }
     deps: [
         Dep { name: "onnxrt" }

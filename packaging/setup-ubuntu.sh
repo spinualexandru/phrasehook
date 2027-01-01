@@ -24,7 +24,7 @@ fi
 ldconfig
 
 # Install a pinned compiler release and verify its published archive checksum.
-version=0.0.28
+version=0.0.30
 case $(uname -m) in x86_64) host=linux-x86_64 ;; aarch64) host=linux-arm64 ;; *) exit 1 ;; esac
 base=https://github.com/anomalyco/blood/releases/download/v$version
 archive=blood-$version-$host.tar.gz

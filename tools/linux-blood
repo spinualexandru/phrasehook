@@ -1,5 +1,5 @@
 #!/bin/sh
-# Use system headers when available (including the release container). Blood 0.0.28
+# Use system headers when available (including the release container). Blood
 # only permits external UI packages to include headers from system search paths.
 set -eu
 if [ -n "${BLOOD_CC:-}" ] || [ -f /usr/include/webgpu/wgpu.h ] || [ -f /usr/local/include/webgpu/wgpu.h ]; then

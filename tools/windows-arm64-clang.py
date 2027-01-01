@@ -22,7 +22,7 @@ def build(command):
     if nop not in header:
         return subprocess.call(command)
 
-    # Blood 0.0.28 accepts Clang's built-in headers under LLVM/lib/clang
+    # Blood accepts Clang's built-in headers under LLVM/lib/clang
     # on Windows. Stage a separate compiler there, beside the installed
     # version. Clang finds its resources relative to its executable.
     with tempfile.TemporaryDirectory(dir=resources.parent, prefix="phrasehook-") as temp:

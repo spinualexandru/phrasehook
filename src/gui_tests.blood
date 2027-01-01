@@ -221,7 +221,7 @@ test "settings messages save structured actions and preserve runtime state on re
 
 @target(os: "linux")
 test "closing GUI work cancels and reaps a running subprocess" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let temp = std.test.TempDir.with_prefix("phrasehook-gui-test-")?
         defer { temp.close()? }
         let pidfile = temp.join("pid")?

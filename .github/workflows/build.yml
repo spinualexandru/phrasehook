@@ -81,7 +81,7 @@ jobs:
             target/dist/*.AppImage.zsync
           if-no-files-found: error
 
-  # Blood 0.0.28 only ships an x64 Windows compiler. Its test runner always
+  # Blood only ships an x64 Windows compiler. Its test runner always
   # targets x64, while the packaged executables and smoke tests use the host OS.
   windows:
     strategy:
@@ -99,7 +99,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Blood
         run: |
-          $version = '0.0.28'
+          $version = '0.0.30'
           $name = "blood-$version-windows-x86_64.zip"
           $base = "https://github.com/anomalyco/blood/releases/download/v$version"
           Invoke-WebRequest "$base/$name" -OutFile "$env:RUNNER_TEMP/$name"

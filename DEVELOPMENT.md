@@ -2,7 +2,7 @@
 
 ## Build
 
-Use Blood **0.0.28**, Clang **19 or newer**, Git, and Python 3. The first dependency fetch requires network access. The `just` recipes also prepare the inference runtime.
+Use Blood **0.0.30**, Clang **19 or newer**, Git, and Python 3. The first dependency fetch requires network access. The `just` recipes also prepare the inference runtime.
 
 ```sh
 just build
@@ -28,7 +28,7 @@ tools/linux-blood build -o target/blood/phrasehook
 
 ### Windows
 
-Use Clang, lld-link, the MSVC C++ Build Tools, and Windows SDK. In PowerShell, run `./tools/windows-sdk.ps1 -Arch x64`, `python tools/setup.py`, and `blood pkg fetch`. Blood 0.0.28 builds Windows tests for x64 even on ARM64. Run `blood test --engine native --timeout 1200` in this shell.
+Use Clang, lld-link, the MSVC C++ Build Tools, and Windows SDK. In PowerShell, run `./tools/windows-sdk.ps1 -Arch x64`, `python tools/setup.py`, and `blood pkg fetch`. Blood builds Windows tests for x64 even on ARM64. Run `blood test --engine native --timeout 1200` in this shell.
 
 For a native build on ARM64, open a fresh PowerShell session and run `./tools/windows-sdk.ps1 -Arch arm64`. The packaging script below selects the native target for both executables. CI runs the packaged service and installer checks on each architecture.
 

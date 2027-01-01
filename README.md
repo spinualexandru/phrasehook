@@ -23,7 +23,7 @@ chmod +x phrasehook-*.AppImage
 
 Run the AppImage wherever this page uses `phrasehook`. Opening it from a file manager shows the settings window. It needs glibc 2.35 or newer and a microphone backend such as PipeWire, PulseAudio, or ALSA. The settings window uses Wayland or X11 and requires a working Vulkan driver. The renderer is bundled.
 
-**From source.** Install Blood 0.0.28, Clang 19 or newer, Python 3, Git, `just`, and the [native UI dependencies](DEVELOPMENT.md#linux). From the project root on Linux, run
+**From source.** Install Blood 0.0.30, Clang 19 or newer, Python 3, Git, `just`, and the [native UI dependencies](DEVELOPMENT.md#linux). From the project root on Linux, run
 
 ```bash
 just build
