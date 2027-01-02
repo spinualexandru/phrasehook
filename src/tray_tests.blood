@@ -17,9 +17,7 @@ $timer.add_Tick({
 })
 "#)
         cmd.timeout_ns = 15000000000
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true,
-        })?
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
         defer { child.abort() }
         let events = std.bytes.Bytes.new()
         let first = child.read_stdout_some(mut events)?

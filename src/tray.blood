@@ -69,9 +69,9 @@ pub fn Tray.open(enabled: bool) -> Tray needs { LinuxTray, std.sys.Process, std.
     if !enabled { return move tray }
     if std.os.target() is .Windows {
         let cmd = windows_tray(std.sys.Process.pid(), r"$tray.Visible = $true")
-        let result = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true, detached: true,
-        })
+        // Piping all three streams keeps the console hidden. With DETACHED_PROCESS,
+        // Windows PowerShell can exit successfully before running the tray script.
+        let result = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
         if move result is .Ok(child) { tray.windows.push_linear(move child) }
     } else {
         tray.linux = LinuxTray.open()
